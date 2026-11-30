@@ -93,10 +93,12 @@ func ReplayBufferedRequests() int {
 		log.Warn().Msg("Reprocess callback not registered")
 		return 0
 	}
-	reprocessableRequests := config.GetReprocessableRequests()
+	// Take, não Get+Remove: tira as entradas do buffer atomicamente, então dois
+	// replays concorrentes (gRPC + heartbeat) nunca enfileiram a mesma request
+	// duas vezes e não há um Lock exclusivo por entrada.
+	reprocessableRequests := config.TakeReprocessableRequests()
 	for _, bufferedReq := range reprocessableRequests {
 		reprocessCallback(bufferedReq.Data)
-		config.RemoveRequestFromBuffer(bufferedReq.RequestNumber)
 	}
 	return len(reprocessableRequests)
 }
