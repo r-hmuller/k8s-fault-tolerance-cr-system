@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -55,6 +56,12 @@ const canaryKey = "999999999"
 // antigo e o buffer pós-snapshot precisa de replay.
 var lastCanary uint64
 
+// canaryMu serializa checkCanary: ele roda no loop do canário e, agora, também
+// ao fim de cada snapshot (Reply). Sem isso, uma leitura obsoleta de um poderia
+// ser comparada com o lastCanary já avançado pelo outro e virar falsa regressão
+// (replay espúrio).
+var canaryMu sync.Mutex
+
 func Monitor() {
 	// This function should be called in a go routine
 	// It should monitor the heartbeat of the interceptor
@@ -66,6 +73,10 @@ func Monitor() {
 	numberRequestsFailed := 0
 	numberRequestsSuccess := 0
 	consecutiveRefused := 0
+
+	// Ao concluir um snapshot, avança o canário antes de liberar o tráfego
+	// (fecha a janela cega entre o snapshot e o próximo tick do canário).
+	crController.RegisterSnapshotCompletedHook(func() { checkCanary(applicationURL) })
 
 	// O canário roda em loop PRÓPRIO: no loop único, um canaryGet lento
 	// (até 30s sob flush) atrasava os ticks de health — janelas de outage
@@ -179,6 +190,9 @@ func canaryLoop(appURL string) {
 // Regressão (valor menor, ou chave sumida) => o backend foi restaurado de um
 // checkpoint anterior => replay do buffer. Depois avança e regrava o canário.
 func checkCanary(appURL string) {
+	canaryMu.Lock()
+	defer canaryMu.Unlock()
+
 	cur, found, err := canaryGet(appURL)
 	if err != nil {
 		// Instrumentação: leituras falhando em série são exatamente o que
