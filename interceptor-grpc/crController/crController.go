@@ -43,6 +43,18 @@ type ReprocessCallback func(data config.RequestData)
 var reprocessCallback ReprocessCallback
 var drainConnectionsCallback func()
 
+// snapshotCompletedHook roda quando um snapshot conclui (Reply "completed"),
+// ainda com o tráfego bloqueado. Registrado pelo heartbeat (que importa este
+// pacote, então o acoplamento é por callback, como o reprocessCallback).
+var snapshotCompletedHook atomic.Pointer[func()]
+
+// RegisterSnapshotCompletedHook registra a função chamada ao concluir um
+// snapshot, antes de o tráfego ser liberado. O heartbeat usa para avançar o
+// canário de regressão: ver heartbeat.checkCanary.
+func RegisterSnapshotCompletedHook(fn func()) {
+	snapshotCompletedHook.Store(&fn)
+}
+
 // RegisterReprocessCallback allows the interceptor package to register its AddRequestToQueue function
 func RegisterReprocessCallback(callback ReprocessCallback) {
 	reprocessCallback = callback
@@ -93,10 +105,12 @@ func ReplayBufferedRequests() int {
 		log.Warn().Msg("Reprocess callback not registered")
 		return 0
 	}
-	reprocessableRequests := config.GetReprocessableRequests()
+	// Take, não Get+Remove: tira as entradas do buffer atomicamente, então dois
+	// replays concorrentes (gRPC + heartbeat) nunca enfileiram a mesma request
+	// duas vezes e não há um Lock exclusivo por entrada.
+	reprocessableRequests := config.TakeReprocessableRequests()
 	for _, bufferedReq := range reprocessableRequests {
 		reprocessCallback(bufferedReq.Data)
-		config.RemoveRequestFromBuffer(bufferedReq.RequestNumber)
 	}
 	return len(reprocessableRequests)
 }
@@ -112,6 +126,16 @@ func (s *server) Reply(_ context.Context, replySnapshot *protos.ReplySnapshotReq
 	// como Snapshoted faria o ClearRequestsMap descartá-las, e um restore
 	// posterior (de um checkpoint mais antigo) as perderia sem replay.
 	if replySnapshot.SnapshotStatus == "completed" {
+		// Avança o canário ANTES de liberar o tráfego e de marcar o buffer.
+		// O checkpoint acabou de capturar o canário em c; se o pod cair antes
+		// do próximo tick (5s) e restaurar desse checkpoint, o backend volta a
+		// c == lastCanary e a regressão passa despercebida: sem replay, as
+		// escritas feitas entre o snapshot e a queda se perdem em silêncio.
+		// Com o canário em c+1 já gravado, qualquer restore deste checkpoint
+		// lê c < c+1 e dispara o replay.
+		if hook := snapshotCompletedHook.Load(); hook != nil {
+			(*hook)()
+		}
 		config.UpdateRequestsToSnapshoted(replySnapshot.LatestRequest)
 	} else {
 		log.Warn().

@@ -56,3 +56,40 @@ func TestReplyCompletedMarksRequestsSnapshoted(t *testing.T) {
 		t.Fatalf("request %d still reprocessable after a completed snapshot", num)
 	}
 }
+
+// O canário precisa avançar quando o snapshot conclui, ainda com o tráfego
+// bloqueado: senão um restore deste checkpoint antes do próximo tick do canário
+// devolve o mesmo valor e a regressão (e o replay) passa despercebida.
+func TestReplyCompletedRunsHookBeforeReleasingTraffic(t *testing.T) {
+	var calls int
+	var gateClosedInHook bool
+	RegisterSnapshotCompletedHook(func() {
+		calls++
+		gateClosedInHook = IsDoingSnapshot.Load()
+	})
+	t.Cleanup(func() { RegisterSnapshotCompletedHook(func() {}) })
+
+	num := config.SaveRequestToBuffer(config.RequestData{Method: "POST", Path: "/"})
+	config.UpdateRequestToProcessed(num)
+
+	sendReply(t, "completed", num)
+
+	if calls != 1 {
+		t.Fatalf("hook called %d times, want 1", calls)
+	}
+	if !gateClosedInHook {
+		t.Fatal("hook ran after traffic was released; the canary must advance while the gate is closed")
+	}
+}
+
+func TestReplyFailedDoesNotRunHook(t *testing.T) {
+	var calls int
+	RegisterSnapshotCompletedHook(func() { calls++ })
+	t.Cleanup(func() { RegisterSnapshotCompletedHook(func() {}) })
+
+	sendReply(t, "failed", 1)
+
+	if calls != 0 {
+		t.Fatalf("hook called %d times for a failed snapshot, want 0", calls)
+	}
+}
