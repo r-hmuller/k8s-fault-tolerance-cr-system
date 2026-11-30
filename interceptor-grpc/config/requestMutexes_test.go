@@ -100,3 +100,57 @@ func TestClearKeepsProcessedWhenCheckpointEnabled(t *testing.T) {
 		t.Fatalf("with checkpoint off got %d entries, want only the pending one", len(got))
 	}
 }
+
+// A request still in flight when the snapshot was taken (drain timeout) can
+// finish after the watermark passed its number. The checkpoint may not hold its
+// effect, so it must stay reprocessable and survive the GC until a LATER
+// snapshot completes.
+func TestLateProcessedStaysReprocessableUntilNextSnapshot(t *testing.T) {
+	resetBuffer()
+	t.Setenv("CHECKPOINT_ENABLED", "true")
+
+	normal := SaveRequestToBuffer(RequestData{})
+	late := SaveRequestToBuffer(RequestData{})
+	UpdateRequestToProcessed(normal)
+
+	UpdateRequestsToSnapshoted(late) // snapshot completes with `late` still in flight
+	UpdateRequestToProcessed(late)   // ...and it finishes only now
+
+	got := GetReprocessableRequests()
+	if len(got) != 1 || got[0].RequestNumber != late {
+		t.Fatalf("after late finish got %d reprocessable, want only the late request", len(got))
+	}
+	if st := got[0].State(); st != Processed {
+		t.Fatalf("late request state = %d, want Processed", st)
+	}
+	if p, pr, s := GetRequestStats(); p != 0 || pr != 1 || s != 1 {
+		t.Fatalf("stats = %d/%d/%d, want 0/1/1", p, pr, s)
+	}
+
+	clearRequestsOnce()
+	if got := GetReprocessableRequests(); len(got) != 1 {
+		t.Fatalf("GC dropped the late request (%d left)", len(got))
+	}
+
+	// A later completed snapshot covers it.
+	UpdateRequestsToSnapshoted(GetLatestRequestNumber())
+	if got := GetReprocessableRequests(); len(got) != 0 {
+		t.Fatalf("late request still reprocessable after the next snapshot (%d)", len(got))
+	}
+	clearRequestsOnce()
+	if p, pr, s := GetRequestStats(); p+pr+s != 0 {
+		t.Fatalf("buffer not empty after GC: %d/%d/%d", p, pr, s)
+	}
+}
+
+// A request that finishes BEFORE the snapshot completes is the normal case and
+// must not be treated as late.
+func TestProcessedBeforeSnapshotIsNotLate(t *testing.T) {
+	resetBuffer()
+	n := SaveRequestToBuffer(RequestData{})
+	UpdateRequestToProcessed(n)
+	UpdateRequestsToSnapshoted(n)
+	if got := GetReprocessableRequests(); len(got) != 0 {
+		t.Fatalf("%d reprocessable, want 0", len(got))
+	}
+}

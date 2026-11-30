@@ -8,6 +8,7 @@ func resetBuffer() {
 		shards[i].mu.Unlock()
 	}
 	snapshotWatermark.Store(0)
+	snapshotEpoch.Store(0)
 	requestNumber.Store(0)
 }
 

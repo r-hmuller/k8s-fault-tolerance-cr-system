@@ -27,13 +27,32 @@ type BufferedRequest struct {
 	Data          RequestData
 	RequestNumber uint64
 	state         atomic.Int32
+
+	// lateEpoch is non-zero for a "late" request: one that finished
+	// (UpdateRequestToProcessed) only after the watermark had already passed
+	// its number, i.e. it was still in flight when the snapshot was taken
+	// (drain timeout) so the checkpoint may not contain its effect. It holds
+	// snapshotEpoch+1 at that moment and stays reprocessable until another
+	// snapshot completes (see isLate).
+	lateEpoch atomic.Uint64
+}
+
+// isLate reports whether the request finished after its snapshot and has not
+// yet been covered by a later completed snapshot.
+func (b *BufferedRequest) isLate() bool {
+	v := b.lateEpoch.Load()
+	return v != 0 && v-1 == snapshotEpoch.Load()
 }
 
 // State returns the lifecycle state. Anything at or below the snapshot
-// watermark is Snapshoted, regardless of the stored Pending/Processed value.
+// watermark is Snapshoted, regardless of the stored Pending/Processed value,
+// unless it is late (finished after the snapshot), which counts as Processed.
 func (b *BufferedRequest) State() int {
-	if b.RequestNumber <= snapshotWatermark.Load() {
+	if b.RequestNumber <= snapshotWatermark.Load() && !b.isLate() {
 		return Snapshoted
+	}
+	if b.RequestNumber <= snapshotWatermark.Load() {
+		return Processed
 	}
 	return int(b.state.Load())
 }
@@ -56,11 +75,19 @@ var requestNumber atomic.Uint64
 // forward. This replaces the per-entry Pending/Processed -> Snapshoted sweep:
 // completing a snapshot is a single atomic update.
 //
-// Invariant: no request is numbered <= watermark and still unbuffered.
-// It holds because Handler gates new traffic (IsDoingSnapshot) until Reply
-// returns, and Reply only advances the watermark to the latest number
-// handed out before the gate closed.
+// Handler gates new traffic (IsDoingSnapshot) until Reply returns, and Reply
+// only advances the watermark to the latest number handed out before the gate
+// closed. The gate waits for in-flight requests to drain, but only up to
+// SNAPSHOT_DRAIN_TIMEOUT: a request still running after that can finish after
+// the watermark passed its number. Those "late" requests (see
+// BufferedRequest.lateEpoch) are kept reprocessable until the next completed
+// snapshot, matching the pre-watermark behavior in which finishing a request
+// re-marked it Processed.
 var snapshotWatermark atomic.Uint64
+
+// snapshotEpoch counts completed snapshots (calls to
+// UpdateRequestsToSnapshoted). It only ever increases.
+var snapshotEpoch atomic.Uint64
 
 func init() {
 	for i := range shards {
@@ -100,19 +127,25 @@ func UpdateRequestToProcessed(number uint64) {
 	s.mu.RUnlock()
 
 	if bufferedReq != nil {
+		if number <= snapshotWatermark.Load() {
+			bufferedReq.lateEpoch.Store(snapshotEpoch.Load() + 1)
+		}
 		bufferedReq.state.Store(Processed)
 	}
 }
 
 // UpdateRequestsToSnapshoted marks every request numbered <= latestRequest as
 // Snapshoted by advancing the watermark (O(1); the watermark never regresses).
+// It also ends the "late" status of requests that finished after an earlier
+// snapshot: this snapshot covers them.
 func UpdateRequestsToSnapshoted(latestRequest uint64) {
 	for {
 		cur := snapshotWatermark.Load()
 		if latestRequest <= cur || snapshotWatermark.CompareAndSwap(cur, latestRequest) {
-			return
+			break
 		}
 	}
+	snapshotEpoch.Add(1)
 }
 
 func ClearRequestsMap() {
@@ -143,7 +176,7 @@ func clearRequestsOnce() {
 		s := &shards[i]
 		s.mu.Lock()
 		for num, req := range s.m {
-			if num <= watermark || (collectProcessed && req.state.Load() == Processed) {
+			if (num <= watermark && !req.isLate()) || (collectProcessed && req.state.Load() == Processed) {
 				delete(s.m, num)
 			}
 		}
@@ -173,7 +206,7 @@ func collectReprocessable(remove bool) []*BufferedRequest {
 			s.mu.RLock()
 		}
 		for num, req := range s.m {
-			if num > watermark {
+			if num > watermark || req.isLate() {
 				out = append(out, req)
 				if remove {
 					delete(s.m, num)
@@ -213,7 +246,7 @@ func GetRequestStats() (pending, processed, snapshoted int) {
 		s.mu.RLock()
 		for num, req := range s.m {
 			switch {
-			case num <= watermark:
+			case num <= watermark && !req.isLate():
 				snapshoted++
 			case req.state.Load() == Processed:
 				processed++
