@@ -3,6 +3,7 @@ package crController
 import (
 	"context"
 	"testing"
+	"time"
 
 	"interceptor-grpc/config"
 	"interceptor-grpc/protos"
@@ -91,5 +92,37 @@ func TestReplyFailedDoesNotRunHook(t *testing.T) {
 
 	if calls != 0 {
 		t.Fatalf("hook called %d times for a failed snapshot, want 0", calls)
+	}
+}
+
+func TestWaitForInFlight(t *testing.T) {
+	if !WaitForInFlight(time.Second) {
+		t.Fatal("nothing in flight: WaitForInFlight should return true")
+	}
+
+	InFlightRequests.Add(1)
+	before := Metrics.InFlightWaitTimeouts.Load()
+	if WaitForInFlight(50 * time.Millisecond) {
+		t.Fatal("a request is still in flight: WaitForInFlight should time out")
+	}
+	if Metrics.InFlightWaitTimeouts.Load() != before+1 {
+		t.Fatal("timeout was not counted")
+	}
+
+	released := make(chan bool, 1)
+	go func() { released <- WaitForInFlight(3 * time.Second) }()
+	time.Sleep(50 * time.Millisecond)
+	InFlightRequests.Done() // also releases the goroutine left by the timed-out call
+	if !<-released {
+		t.Fatal("WaitForInFlight did not return true once the request finished")
+	}
+}
+
+func TestReplyCountsSnapshots(t *testing.T) {
+	completed, failed := Metrics.SnapshotsCompleted.Load(), Metrics.SnapshotsFailed.Load()
+	sendReply(t, "completed", 1)
+	sendReply(t, "failed", 1)
+	if Metrics.SnapshotsCompleted.Load() != completed+1 || Metrics.SnapshotsFailed.Load() != failed+1 {
+		t.Fatal("snapshot counters were not updated")
 	}
 }

@@ -35,6 +35,16 @@ type BufferedRequest struct {
 	// snapshotEpoch+1 at that moment and stays reprocessable until another
 	// snapshot completes (see isLate).
 	lateEpoch atomic.Uint64
+
+	// applyOrder is the order in which the backend applied this request
+	// (ApplyOrderHeader); 0 means unknown (still in flight, failed, or the
+	// backend does not report it). The replay follows it, see collectReprocessable.
+	applyOrder atomic.Uint64
+}
+
+// ApplyOrder returns the backend's apply order for this request, 0 if unknown.
+func (b *BufferedRequest) ApplyOrder() uint64 {
+	return b.applyOrder.Load()
 }
 
 // isLate reports whether the request finished after its snapshot and has not
@@ -44,17 +54,25 @@ func (b *BufferedRequest) isLate() bool {
 	return v != 0 && v-1 == snapshotEpoch.Load()
 }
 
-// State returns the lifecycle state. Anything at or below the snapshot
-// watermark is Snapshoted, regardless of the stored Pending/Processed value,
-// unless it is late (finished after the snapshot), which counts as Processed.
-func (b *BufferedRequest) State() int {
-	if b.RequestNumber <= snapshotWatermark.Load() && !b.isLate() {
+// stateAt is THE definition of a request's lifecycle state, evaluated against a
+// given watermark. Anything at or below the watermark is Snapshoted, regardless
+// of the stored Pending/Processed value, unless it is late (finished after the
+// snapshot), which counts as Processed. Every view of the buffer (State, stats,
+// replay set, GC) goes through it, so they cannot disagree. Sweeps load the
+// watermark once and pass it in, so one sweep sees one consistent boundary.
+func (b *BufferedRequest) stateAt(watermark uint64) int {
+	if b.RequestNumber <= watermark {
+		if b.isLate() {
+			return Processed
+		}
 		return Snapshoted
 	}
-	if b.RequestNumber <= snapshotWatermark.Load() {
-		return Processed
-	}
 	return int(b.state.Load())
+}
+
+// State returns the lifecycle state as of the current snapshot watermark.
+func (b *BufferedRequest) State() int {
+	return b.stateAt(snapshotWatermark.Load())
 }
 
 // shard is one lock-protected slice of the buffer. The padding keeps two
@@ -69,6 +87,24 @@ var shards [numShards]shard
 
 // requestNumber hands out sequential request numbers.
 var requestNumber atomic.Uint64
+
+// bufferedCount is the number of entries currently in the buffer (any state,
+// including Snapshoted ones the GC has not collected yet). It is what
+// MAX_BUFFERED_REQUESTS bounds; every insert and delete goes through it.
+var bufferedCount atomic.Int64
+
+// GetBufferedCount returns the number of entries currently held in the buffer.
+func GetBufferedCount() int64 {
+	return bufferedCount.Load()
+}
+
+// removeLocked deletes an entry; the caller holds s.mu for writing.
+func (s *shard) removeLocked(num uint64) {
+	if _, ok := s.m[num]; ok {
+		delete(s.m, num)
+		bufferedCount.Add(-1)
+	}
+}
 
 // snapshotWatermark is the highest request number covered by a completed
 // snapshot. Every request numbered <= watermark is Snapshoted. It only moves
@@ -99,12 +135,45 @@ func shardFor(num uint64) *shard {
 	return &shards[num&(numShards-1)]
 }
 
+// GetSnapshotWatermark returns the highest request number covered by a
+// completed snapshot.
+func GetSnapshotWatermark() uint64 {
+	return snapshotWatermark.Load()
+}
+
+// GetSnapshotEpoch returns how many snapshots have completed.
+func GetSnapshotEpoch() uint64 {
+	return snapshotEpoch.Load()
+}
+
 func GetLatestRequestNumber() uint64 {
 	return requestNumber.Load()
 }
 
-// SaveRequestToBuffer stores a copy of the request data for potential reprocessing
+// SaveRequestToBuffer stores a copy of the request data for potential
+// reprocessing, with no size limit (used by the replay, which re-registers
+// entries it just took out of the buffer).
 func SaveRequestToBuffer(data RequestData) uint64 {
+	bufferedCount.Add(1)
+	return insertRequest(data)
+}
+
+// TrySaveRequestToBuffer is SaveRequestToBuffer for new client traffic: when
+// limit > 0 and the buffer already holds limit entries it stores nothing and
+// returns ok=false, so the caller can refuse the request (503) instead of
+// letting an unbounded buffer exhaust the interceptor's memory. The slot is
+// reserved atomically, so concurrent callers can never overshoot the limit.
+func TrySaveRequestToBuffer(data RequestData, limit int64) (num uint64, ok bool) {
+	if n := bufferedCount.Add(1); limit > 0 && n > limit {
+		bufferedCount.Add(-1)
+		return 0, false
+	}
+	return insertRequest(data), true
+}
+
+// insertRequest numbers and stores the request. bufferedCount was already
+// incremented by the caller.
+func insertRequest(data RequestData) uint64 {
 	num := requestNumber.Add(1)
 
 	bufferedReq := &BufferedRequest{
@@ -121,12 +190,23 @@ func SaveRequestToBuffer(data RequestData) uint64 {
 }
 
 func UpdateRequestToProcessed(number uint64) {
+	UpdateRequestToProcessedWithOrder(number, 0)
+}
+
+// UpdateRequestToProcessedWithOrder marks the request Processed and records the
+// order in which the backend applied it (0 = unknown). Call it before the
+// response is released to the client, so the determinant is logged before
+// anyone can observe the effect.
+func UpdateRequestToProcessedWithOrder(number uint64, applyOrder uint64) {
 	s := shardFor(number)
 	s.mu.RLock()
 	bufferedReq := s.m[number]
 	s.mu.RUnlock()
 
 	if bufferedReq != nil {
+		if applyOrder != 0 {
+			bufferedReq.applyOrder.Store(applyOrder)
+		}
 		if number <= snapshotWatermark.Load() {
 			bufferedReq.lateEpoch.Store(snapshotEpoch.Load() + 1)
 		}
@@ -176,8 +256,9 @@ func clearRequestsOnce() {
 		s := &shards[i]
 		s.mu.Lock()
 		for num, req := range s.m {
-			if (num <= watermark && !req.isLate()) || (collectProcessed && req.state.Load() == Processed) {
-				delete(s.m, num)
+			st := req.stateAt(watermark)
+			if st == Snapshoted || (collectProcessed && st == Processed) {
+				s.removeLocked(num)
 			}
 		}
 		s.mu.Unlock()
@@ -206,10 +287,10 @@ func collectReprocessable(remove bool) []*BufferedRequest {
 			s.mu.RLock()
 		}
 		for num, req := range s.m {
-			if num > watermark || req.isLate() {
+			if req.stateAt(watermark) != Snapshoted {
 				out = append(out, req)
 				if remove {
-					delete(s.m, num)
+					s.removeLocked(num)
 				}
 			}
 		}
@@ -220,7 +301,31 @@ func collectReprocessable(remove bool) []*BufferedRequest {
 		}
 	}
 
-	sort.Slice(out, func(i, j int) bool { return out[i].RequestNumber < out[j].RequestNumber })
+	// Replay order. Requests whose apply order the backend reported go first,
+	// in that order: it is the order in which they actually took effect, which
+	// can differ from the request numbers when requests overlapped. Requests
+	// without one (in flight when the backend died, failed, or a backend that
+	// does not report it) follow, by request number. With a backend that
+	// reports nothing this is the plain request-number order.
+	//
+	// Orders from different backend incarnations are never mixed: a replay
+	// takes every request not covered by a snapshot at once, and the
+	// re-registered ones carry orders from the restored counter.
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		ao, bo := a.applyOrder.Load(), b.applyOrder.Load()
+		switch {
+		case ao != 0 && bo != 0:
+			if ao != bo {
+				return ao < bo
+			}
+		case ao != 0:
+			return true
+		case bo != 0:
+			return false
+		}
+		return a.RequestNumber < b.RequestNumber
+	})
 	return out
 }
 
@@ -244,11 +349,11 @@ func GetRequestStats() (pending, processed, snapshoted int) {
 	for i := range shards {
 		s := &shards[i]
 		s.mu.RLock()
-		for num, req := range s.m {
-			switch {
-			case num <= watermark && !req.isLate():
+		for _, req := range s.m {
+			switch req.stateAt(watermark) {
+			case Snapshoted:
 				snapshoted++
-			case req.state.Load() == Processed:
+			case Processed:
 				processed++
 			default:
 				pending++
@@ -263,6 +368,6 @@ func GetRequestStats() (pending, processed, snapshoted int) {
 func RemoveRequestFromBuffer(requestNum uint64) {
 	s := shardFor(requestNum)
 	s.mu.Lock()
-	delete(s.m, requestNum)
+	s.removeLocked(requestNum)
 	s.mu.Unlock()
 }

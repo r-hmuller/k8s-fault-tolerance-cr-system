@@ -75,6 +75,7 @@ The `k8s-cr-daemon` runs directly on the worker node (not as a pod), launched by
 | `NAMESPACE` / `SERVICE_NAME` / `REGISTRY_NAME` | Target pod identity + registry for checkpoint images |
 | `HEARTBEAT_ENABLED` / `HEARTBEAT_PATH` | Backend health probing |
 | `CHECKPOINT_ENABLED` / `CHECKPOINT_INTERVAL` | Periodic checkpoint trigger |
+| `MAX_BUFFERED_REQUESTS` | Optional cap on buffered requests; above it new writes get 503 (default 0 = unlimited). See README, "Bounding the log" |
 
 ### k8s-cr-daemon
 

@@ -182,6 +182,19 @@ func GetDirectApplicationURL() string {
 	return os.Getenv("DIRECT_APPLICATION_URL")
 }
 
+// GetMaxBufferedRequests returns the cap on entries held in the request buffer
+// (env MAX_BUFFERED_REQUESTS). 0, absent or invalid means unlimited. Above the
+// cap, new state-changing requests are refused with 503 instead of growing the
+// buffer until the interceptor, and with it the only copy of the log, runs out
+// of memory.
+func GetMaxBufferedRequests() int64 {
+	n, err := strconv.ParseInt(os.Getenv("MAX_BUFFERED_REQUESTS"), 10, 64)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
 func GetCheckpointInterval() int {
 	checkpointInterval, err := strconv.Atoi(os.Getenv("CHECKPOINT_INTERVAL"))
 	if err != nil {

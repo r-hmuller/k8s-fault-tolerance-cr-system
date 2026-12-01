@@ -10,11 +10,16 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rs/zerolog/log"
 )
+
+// bufferFullLogged keeps the "buffer is full" warning to one line per episode.
+var bufferFullLogged atomic.Bool
 
 var lock = &sync.RWMutex{}
 var singleInstance *http.Client
@@ -81,7 +86,10 @@ func processQueue(ctx context.Context) {
 				break
 			}
 			crController.InFlightRequests.Add(1)
-			res := forwardBuffered(request.Data)
+			// Replay-only items (no waiting client) were taken out of the
+			// buffer just before being queued, so re-registering them must
+			// never be refused by the buffer cap.
+			res := forwardBuffered(request.Data, request.RespCh == nil)
 			crController.InFlightRequests.Done()
 			if request.RespCh != nil {
 				// Canal buffered(1): se o handler já desistiu (timeout/
@@ -147,20 +155,39 @@ func Handler(w http.ResponseWriter, r *http.Request) {
 
 	crController.InFlightRequests.Add(1)
 	defer crController.InFlightRequests.Done()
-	writeResult(w, forwardBuffered(data))
+	writeResult(w, forwardBuffered(data, false))
 }
 
 // forwardBuffered registra o request no buffer de reprocess, encaminha pra
 // aplicação e marca como processado. GET/HEAD não mutam estado: vão direto,
 // sem entrar no buffer (replay de leituras seria inútil e incharia o buffer
 // entre snapshots).
-func forwardBuffered(data config.RequestData) config.Result {
+//
+// replay=true marks a request being re-registered by the recovery replay: it is
+// always admitted. Any other state-changing request is refused with 503 when the
+// buffer is at MAX_BUFFERED_REQUESTS, before it reaches the application.
+func forwardBuffered(data config.RequestData, replay bool) config.Result {
 	if data.Method == http.MethodGet || data.Method == http.MethodHead {
 		return sendRequest(data, 0)
 	}
-	requestNumber := config.SaveRequestToBuffer(data)
+	var requestNumber uint64
+	if replay {
+		requestNumber = config.SaveRequestToBuffer(data)
+	} else {
+		num, ok := config.TrySaveRequestToBuffer(data, config.GetMaxBufferedRequests())
+		if !ok {
+			crController.Metrics.RejectedRequests.Add(1)
+			if bufferFullLogged.CompareAndSwap(false, true) {
+				log.Warn().Int64("buffered", config.GetBufferedCount()).Int64("limit", config.GetMaxBufferedRequests()).
+					Msg("Request buffer is full: refusing new state-changing requests with 503 until a snapshot frees space")
+			}
+			return config.Result{Status: http.StatusServiceUnavailable, Body: []byte("request buffer full, retry later\n")}
+		}
+		requestNumber = num
+		bufferFullLogged.Store(false)
+	}
 	res := sendRequest(data, requestNumber)
-	config.UpdateRequestToProcessed(requestNumber)
+	config.UpdateRequestToProcessedWithOrder(requestNumber, res.ApplyOrder)
 	return res
 }
 
@@ -209,7 +236,21 @@ func sendRequest(data config.RequestData, uuid uint64) config.Result {
 		log.Err(closeErr).Msg("Error closing response body")
 		return config.Result{Status: 500}
 	}
-	return config.Result{Status: resp.StatusCode, Body: body}
+	return config.Result{Status: resp.StatusCode, Body: body, ApplyOrder: parseApplyOrder(resp.Header)}
+}
+
+// parseApplyOrder reads the backend's apply order from the response; 0 when
+// absent or malformed (the replay then falls back to request-number order).
+func parseApplyOrder(h http.Header) uint64 {
+	v := h.Get(config.ApplyOrderHeader)
+	if v == "" {
+		return 0
+	}
+	n, err := strconv.ParseUint(strings.TrimSpace(v), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return n
 }
 
 func getHttpClient() *http.Client {

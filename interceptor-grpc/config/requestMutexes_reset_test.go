@@ -7,6 +7,7 @@ func resetBuffer() {
 		shards[i].m = make(map[uint64]*BufferedRequest)
 		shards[i].mu.Unlock()
 	}
+	bufferedCount.Store(0)
 	snapshotWatermark.Store(0)
 	snapshotEpoch.Store(0)
 	requestNumber.Store(0)
