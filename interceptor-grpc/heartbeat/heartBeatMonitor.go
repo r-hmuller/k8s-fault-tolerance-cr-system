@@ -76,7 +76,14 @@ func Monitor() {
 
 	// Ao concluir um snapshot, avança o canário antes de liberar o tráfego
 	// (fecha a janela cega entre o snapshot e o próximo tick do canário).
-	crController.RegisterSnapshotCompletedHook(func() { checkCanary(applicationURL) })
+	crController.RegisterSnapshotCompletedHook(func() {
+		if checkCanary(applicationURL) {
+			crController.Metrics.CanaryAdvanceOK.Add(1)
+			return
+		}
+		crController.Metrics.CanaryAdvanceFailed.Add(1)
+		log.Warn().Msg("Canary not advanced after snapshot: a crash before the next canary tick would go undetected")
+	})
 
 	// O canário roda em loop PRÓPRIO: no loop único, um canaryGet lento
 	// (até 30s sob flush) atrasava os ticks de health — janelas de outage
@@ -189,7 +196,8 @@ func canaryLoop(appURL string) {
 // checkCanary lê o canário no backend e compara com o último valor escrito.
 // Regressão (valor menor, ou chave sumida) => o backend foi restaurado de um
 // checkpoint anterior => replay do buffer. Depois avança e regrava o canário.
-func checkCanary(appURL string) {
+// It reports whether the canary was read AND advanced (written) successfully.
+func checkCanary(appURL string) bool {
 	canaryMu.Lock()
 	defer canaryMu.Unlock()
 
@@ -198,7 +206,7 @@ func checkCanary(appURL string) {
 		// Instrumentação: leituras falhando em série são exatamente o que
 		// atrasa o veredito (e mantém o gate fechado) — precisa ser visível.
 		log.Warn().Err(err).Msg("Canary read failed")
-		return
+		return false
 	}
 	if found {
 		if lastCanary == 0 {
@@ -219,7 +227,9 @@ func checkCanary(appURL string) {
 	lastCanary++
 	if err := canaryPost(appURL, lastCanary); err != nil {
 		lastCanary-- // não conseguiu gravar: não avança a régua
+		return false
 	}
+	return true
 }
 
 // stateRegressionRecovery bloqueia brevemente a admissão, re-enfileira o buffer
@@ -228,6 +238,10 @@ func stateRegressionRecovery() {
 	log.Warn().Uint64("last_canary", lastCanary).
 		Msg("State regression detected (canary rolled back): backend restored from older checkpoint")
 	crController.IsContainerUnavailable.Store(true)
+	crController.Metrics.StateRegressions.Add(1)
+	// Requests that passed the gate just before it closed are still running;
+	// let them finish so they cannot overtake the older requests being replayed.
+	crController.WaitForInFlight(time.Duration(config.GetSnapshotDrainTimeout()) * time.Second)
 	n := crController.ReplayBufferedRequests()
 	crController.IsContainerUnavailable.Store(false)
 	log.Warn().Int("replayed", n).Msg("State regression recovery: buffered requests queued for replay")

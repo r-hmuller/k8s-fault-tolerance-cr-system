@@ -65,6 +65,90 @@ checkpoint/restore events.
 Each component keeps its own build files (`go.mod` / `requirements.txt`) and can
 be built independently from its subdirectory.
 
+## Guarantees and assumptions
+
+The system is **checkpoint + input-log rollback recovery**: the interceptor
+periodically checkpoints the backend pod (CRIU), logs every state-changing
+request (everything but `GET`/`HEAD`) in memory, and after a restore from an
+older checkpoint re-sends the logged requests that the checkpoint does not
+cover. What this does and does not promise:
+
+- **At-least-once, not exactly-once.** A request can be executed twice: a
+  client that retries after a timeout, a request still in flight when a
+  snapshot was taken (`SNAPSHOT_DRAIN_TIMEOUT`), or a replay of something the
+  checkpoint already held. Replayed requests are re-registered under a new
+  number, so the backend cannot deduplicate them by the `Interceptor-Controller`
+  header.
+- **Replay order.** Requests ran concurrently before the failure but are
+  replayed one at a time. If the backend reports the order in which it applied
+  each request (`X-Apply-Order`, see below) the replay follows it. Otherwise it
+  follows the order in which the interceptor saw the requests, which can differ
+  from the execution order for *overlapping* requests; that only matters when
+  such requests do not commute (e.g. two writes to the same key, appends,
+  compare-and-set). The workload should either be commutative or report
+  `X-Apply-Order`.
+- **Responses are not replayed.** The original client was already answered; the
+  replayed execution's result is discarded and may differ from what that client
+  saw. A request that failed with an error during an outage is still logged and
+  may be applied by a later replay.
+- **Failure model.** One failure at a time: the backend can fail, the interceptor
+  cannot. The log lives in the interceptor's memory, and so does the replay
+  queue. If the interceptor dies, or the log grows until it runs out of memory,
+  there is nothing to replay (see "Bounding the log" below). There is a single
+  interceptor per backend.
+- **Detecting a restore.** A canary key with a monotonic counter is written
+  every 5 s; a read lower than the last written value means the backend came
+  back from an older checkpoint and triggers the replay. The canary is also
+  advanced when a snapshot completes, before traffic is released, so a crash
+  right after a snapshot is detected too (requires `HEARTBEAT_ENABLED`).
+- **Out-of-process effects** (clocks, randomness, calls to other systems) are
+  not rolled back or reproduced by a replay.
+
+### Bounding the log
+
+The log is the only copy of the requests since the last snapshot, and it lives
+in the interceptor's memory, so letting it grow until the process is killed
+loses exactly what recovery needs. Set `MAX_BUFFERED_REQUESTS` (default `0` =
+unlimited) to cap the number of entries: once the buffer holds that many, new
+state-changing requests are refused with `503 Service Unavailable` before they
+reach the application, and reads (`GET`/`HEAD`, never buffered) keep working.
+
+- The count includes entries already covered by a snapshot that the garbage
+  collector (every 60 s) has not removed yet, so size the cap for
+  `request rate x (checkpoint interval + 60 s)` plus headroom, or it will refuse
+  traffic while snapshots are healthy.
+- The recovery replay is never refused: it re-registers entries it has just
+  taken out of the buffer. New traffic admitted in the meantime can therefore
+  push the count above the cap by up to the size of one replay; the cap is a
+  soft bound for that case.
+- `GET /_internal/stats` shows `buffer.total`, `buffer.limit` and
+  `counters.rejected_requests`.
+
+### `X-Apply-Order` (optional backend contract)
+
+A backend can make the replay reproduce its real execution order by returning,
+on the response to each request, the header `X-Apply-Order: <n>` where `n` is:
+
+- a decimal unsigned integer from **one counter per backend instance**, taken at
+  the point where the request's effect is applied (inside the critical section
+  that serializes writes), strictly increasing, starting at 1;
+- kept in the backend's checkpointed memory, so a restore rewinds it together
+  with the data (a per-key version is not enough: the interceptor orders across
+  keys without knowing what a key is);
+- absent, `0` or malformed means "unknown": such requests are replayed after the
+  ones that have an order, by request number.
+
+Known gap: a request that was still in flight when the backend died has no
+order, and an acknowledged request may have depended on its effect.
+
+### Inspecting the interceptor
+
+`GET /_internal/stats` (same port as the proxy) returns JSON with the buffer
+(pending / processed / snapshotted entries, latest request, snapshot watermark
+and epoch), the recovery queue length, the gate flags, and counters for
+snapshots, state regressions, replayed requests, in-flight wait timeouts and
+canary advances.
+
 ## Reproducing the experiments
 
 See [`TESTING.md`](TESTING.md) for the end-to-end walkthrough (testbed topology,

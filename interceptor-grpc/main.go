@@ -54,6 +54,7 @@ func startListener() {
 	router := mux.NewRouter()
 	router.PathPrefix("/_internal/pod/restart/start").HandlerFunc(crController.PodBeganRestarting)
 	router.PathPrefix("/_internal/pod/restart/end").HandlerFunc(crController.PodEndedRestarting)
+	router.Path("/_internal/stats").HandlerFunc(interceptor.StatsHandler)
 	router.PathPrefix("/").HandlerFunc(interceptor.Handler)
 
 	if err := http.ListenAndServe(config.GetInterceptorPort(), router); err != nil {
