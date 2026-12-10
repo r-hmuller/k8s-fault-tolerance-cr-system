@@ -112,6 +112,7 @@ func ReplayBufferedRequests() int {
 	for _, bufferedReq := range reprocessableRequests {
 		reprocessCallback(bufferedReq.Data)
 	}
+	Metrics.ReplayedRequests.Add(uint64(len(reprocessableRequests)))
 	return len(reprocessableRequests)
 }
 
@@ -137,7 +138,9 @@ func (s *server) Reply(_ context.Context, replySnapshot *protos.ReplySnapshotReq
 			(*hook)()
 		}
 		config.UpdateRequestsToSnapshoted(replySnapshot.LatestRequest)
+		Metrics.SnapshotsCompleted.Add(1)
 	} else {
+		Metrics.SnapshotsFailed.Add(1)
 		log.Warn().
 			Str("status", replySnapshot.SnapshotStatus).
 			Msg("Snapshot not completed: buffered requests stay reprocessable")

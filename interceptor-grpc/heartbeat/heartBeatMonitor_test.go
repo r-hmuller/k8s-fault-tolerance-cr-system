@@ -5,7 +5,9 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"interceptor-grpc/config"
 	"interceptor-grpc/crController"
@@ -124,5 +126,37 @@ func TestWithoutAdvanceTheRestoreGoesUndetected(t *testing.T) {
 	got := scenario(t, nil)
 	if got != 0 {
 		t.Fatalf("replayed %d requests; the control scenario was expected to miss the restore", got)
+	}
+}
+
+// Requests that passed the gate just before it closed are still running when a
+// regression is detected. The replay must wait for them, or they could run
+// against the restored state ahead of the older requests being replayed.
+func TestRegressionRecoveryWaitsForInFlightRequests(t *testing.T) {
+	var replayed atomic.Int32
+	crController.RegisterReprocessCallback(func(config.RequestData) { replayed.Add(1) })
+	emptyBuffer()
+	t.Cleanup(emptyBuffer)
+	config.UpdateRequestToProcessed(config.SaveRequestToBuffer(config.RequestData{Method: "POST", Path: "/k"}))
+
+	crController.InFlightRequests.Add(1) // a request admitted before the gate closed
+	done := make(chan struct{})
+	go func() {
+		stateRegressionRecovery()
+		close(done)
+	}()
+
+	time.Sleep(150 * time.Millisecond)
+	if n := replayed.Load(); n != 0 {
+		t.Fatalf("replay started (%d requests) while a request was still in flight", n)
+	}
+	crController.InFlightRequests.Done()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("recovery did not finish after the in-flight request completed")
+	}
+	if n := replayed.Load(); n != 1 {
+		t.Fatalf("replayed %d requests, want 1", n)
 	}
 }
