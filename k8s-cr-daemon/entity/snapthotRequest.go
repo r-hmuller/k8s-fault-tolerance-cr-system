@@ -6,4 +6,6 @@ type SnapshotRequest struct {
 	RegistryName       string
 	LatestRequest      uint64
 	SnapshotGeneration uint64
+	ContainerName      string
+	LabelSelector      string
 }

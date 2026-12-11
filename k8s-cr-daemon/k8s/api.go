@@ -12,17 +12,19 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 
+	"github.com/r-hmuller/k8s-cr-daemon/config"
 	"github.com/r-hmuller/k8s-cr-daemon/entity"
+	"github.com/rs/zerolog/log"
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
-
-	"github.com/r-hmuller/k8s-cr-daemon/config"
-	"github.com/rs/zerolog/log"
 )
 
 type SnapshotResponse struct {
@@ -34,77 +36,186 @@ var (
 	tagBaseImage      = func(imageID, targetTag string) ([]byte, error) {
 		return exec.Command("buildah", "tag", imageID, targetTag).CombinedOutput()
 	}
+
+	k8sClientMu      sync.Mutex
+	cachedClientset  kubernetes.Interface
+	cachedRestConfig *rest.Config
+	buildClientsetFn = buildKubernetesClientset
 )
 
+func buildKubernetesClientset() (kubernetes.Interface, *rest.Config, error) {
+	kubeconfig := strings.TrimSpace(os.Getenv("CR_DAEMON_KUBECONFIG_PATH"))
+	var (
+		restCfg *rest.Config
+		err     error
+	)
+	if kubeconfig != "" {
+		restCfg, err = clientcmd.BuildConfigFromFlags("", kubeconfig)
+	} else {
+		restCfg, err = rest.InClusterConfig()
+		if err != nil {
+			fallback := filepath.Join(os.Getenv("CR_DAEMON_HOME"), ".kube", "configFromFlags")
+			restCfg, err = clientcmd.BuildConfigFromFlags("", fallback)
+		}
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to build kubernetes config: %w", err)
+	}
+
+	clientset, err := kubernetes.NewForConfig(restCfg)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to create kubernetes clientset: %w", err)
+	}
+	return clientset, restCfg, nil
+}
+
+func getClientset() (kubernetes.Interface, *rest.Config, error) {
+	k8sClientMu.Lock()
+	defer k8sClientMu.Unlock()
+	if cachedClientset != nil {
+		return cachedClientset, cachedRestConfig, nil
+	}
+	cs, cfg, err := buildClientsetFn()
+	if err != nil {
+		return nil, nil, err
+	}
+	cachedClientset = cs
+	cachedRestConfig = cfg
+	return cachedClientset, cachedRestConfig, nil
+}
+
+func resetCachedClientset() {
+	k8sClientMu.Lock()
+	cachedClientset = nil
+	cachedRestConfig = nil
+	k8sClientMu.Unlock()
+}
+
+func selectTargetPod(pods []v1.Pod, serviceName string) (v1.Pod, bool) {
+	var fallback *v1.Pod
+	for i := range pods {
+		pod := &pods[i]
+		if serviceName != "" && !strings.Contains(pod.Name, serviceName) {
+			continue
+		}
+		if pod.Status.Phase == v1.PodRunning && pod.DeletionTimestamp == nil {
+			return *pod, true
+		}
+		if fallback == nil {
+			fallback = pod
+		}
+	}
+	if fallback != nil {
+		return *fallback, true
+	}
+	return v1.Pod{}, false
+}
+
+func selectTargetContainer(pod v1.Pod, requestedContainer string) (v1.Container, error) {
+	if len(pod.Spec.Containers) == 0 {
+		return v1.Container{}, fmt.Errorf("pod %s has no containers in spec", pod.Name)
+	}
+	target := strings.TrimSpace(requestedContainer)
+	if target == "" {
+		target = config.GetDefaultContainerName()
+	}
+	if target == "" {
+		return pod.Spec.Containers[0], nil
+	}
+	for _, c := range pod.Spec.Containers {
+		if c.Name == target {
+			return c, nil
+		}
+	}
+	return v1.Container{}, fmt.Errorf("container %q not found in pod %s", target, pod.Name)
+}
+
+func resolveRegistryImage(registryServer, registryNamespace, serviceName, tag string) string {
+	server := strings.TrimRight(strings.TrimSpace(registryServer), "/")
+	ns := strings.Trim(strings.TrimSpace(registryNamespace), "/")
+	if strings.TrimSpace(tag) == "" {
+		tag = "latest"
+	}
+	if ns != "" {
+		return fmt.Sprintf("%s/%s/%s:%s", server, ns, serviceName, tag)
+	}
+	return fmt.Sprintf("%s/%s:%s", server, serviceName, tag)
+}
+
 func GetPodByName(ctx context.Context, snapshotRequest entity.SnapshotRequest) (KubeletSnapshot, error) {
-	pods, err := listNamespacePods(ctx, snapshotRequest.Namespace)
+	labelSelector := strings.TrimSpace(snapshotRequest.LabelSelector)
+	if labelSelector == "" {
+		labelSelector = config.GetDefaultLabelSelector()
+	}
+
+	pods, err := listNamespacePods(ctx, snapshotRequest.Namespace, labelSelector)
 	if err != nil {
 		return KubeletSnapshot{}, err
 	}
-	for _, pod := range pods {
-		if strings.Contains(pod.Name, snapshotRequest.ServiceName) {
-			containerName := pod.Spec.Containers[0].Name
-			containerImage := pod.Spec.Containers[0].Image
-			containerImageID := ""
-			for _, cs := range pod.Status.ContainerStatuses {
-				if cs.Name == containerName {
-					if cs.Image != "" {
-						containerImage = cs.Image
-					}
-					containerImageID = strings.TrimPrefix(cs.ImageID, "docker-pullable://")
-					if idx := strings.LastIndex(containerImageID, "@"); idx >= 0 {
-						containerImageID = containerImageID[idx+1:]
-					}
-					if id := resolveImageStorageID(cs.Image, cs.ImageID, containerImageID); id != "" {
-						containerImageID = id
-					}
-					// Garante um repoTag estável na imagem-base (alvo do rootfsImageRef)
-					// e a pina no storage até o restore. Sem isso, o push do checkpoint
-					// pra :latest rouba o único nome da base → no restore o cri-o não
-					// resolve someNameOfTheImage → ContainerStatus.Image vazio → pod
-					// NotReady. buildah tag é só metadado (compartilha containers/storage
-					// com o cri-o), não mexe em layer.
-					if containerImageID != "" {
-						if out, terr := tagBaseImage(containerImageID, "localhost/kv-test-base:restore"); terr != nil {
-							log.Warn().Err(terr).Str("id", containerImageID).Str("output", string(out)).Msg("Falha ao taguear imagem-base p/ restore (não-fatal)")
-						} else {
-							log.Info().Str("id", containerImageID).Msg("Imagem-base tagueada p/ restore: localhost/kv-test-base:restore")
-						}
-					}
-					break
+
+	pod, ok := selectTargetPod(pods, snapshotRequest.ServiceName)
+	if !ok {
+		return KubeletSnapshot{}, fmt.Errorf("pod %s not found", snapshotRequest.ServiceName)
+	}
+
+	container, err := selectTargetContainer(pod, snapshotRequest.ContainerName)
+	if err != nil {
+		return KubeletSnapshot{}, err
+	}
+
+	containerName := container.Name
+	containerImage := container.Image
+	containerImageID := ""
+	restoreTag := config.GetBaseRestoreTag(snapshotRequest.ServiceName)
+
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.Name == containerName {
+			if cs.Image != "" {
+				containerImage = cs.Image
+			}
+			containerImageID = strings.TrimPrefix(cs.ImageID, "docker-pullable://")
+			if idx := strings.LastIndex(containerImageID, "@"); idx >= 0 {
+				containerImageID = containerImageID[idx+1:]
+			}
+			if id := resolveImageStorageID(cs.Image, cs.ImageID, containerImageID); id != "" {
+				containerImageID = id
+			}
+			// Garante um repoTag estável na imagem-base (alvo do rootfsImageRef)
+			// e a pina no storage até o restore. Sem isso, o push do checkpoint
+			// pra :latest rouba o único nome da base -> no restore o cri-o não
+			// resolve someNameOfTheImage -> ContainerStatus.Image vazio -> pod
+			// NotReady. buildah tag é só metadado (compartilha containers/storage
+			// com o cri-o), não mexe em layer.
+			if containerImageID != "" {
+				if out, terr := tagBaseImage(containerImageID, restoreTag); terr != nil {
+					log.Warn().Err(terr).Str("id", containerImageID).Str("tag", restoreTag).Str("output", string(out)).Msg("Falha ao taguear imagem-base p/ restore (não-fatal)")
+				} else {
+					log.Info().Str("id", containerImageID).Str("tag", restoreTag).Msg("Imagem-base tagueada p/ restore")
 				}
 			}
-			return KubeletSnapshot{
-				Namespace:        pod.Namespace,
-				PodName:          pod.Name,
-				ContainerName:    containerName,
-				ServiceName:      snapshotRequest.ServiceName,
-				ContainerImage:   containerImage,
-				ContainerImageID: containerImageID,
-			}, nil
+			break
 		}
 	}
-	return KubeletSnapshot{}, fmt.Errorf("pod %s not found", snapshotRequest.ServiceName)
+
+	return KubeletSnapshot{
+		Namespace:        pod.Namespace,
+		PodName:          pod.Name,
+		ContainerName:    containerName,
+		ServiceName:      snapshotRequest.ServiceName,
+		RegistryName:     snapshotRequest.RegistryName,
+		ContainerImage:   containerImage,
+		ContainerImageID: containerImageID,
+	}, nil
 }
 
-func getPods(ctx context.Context, namespace string) ([]v1.Pod, error) {
-	kubeconfig := os.Getenv("CR_DAEMON_KUBECONFIG_PATH")
-	if kubeconfig == "" {
-		kubeconfig = os.Getenv("CR_DAEMON_HOME") + "/.kube/configFromFlags"
-	}
-
-	_ = os.Getenv("CR_DAEMON_K8S_IP")
-	// use the current context in kubeconfig
-	configFromFlags, err := clientcmd.BuildConfigFromFlags("", kubeconfig)
+func getPods(ctx context.Context, namespace, labelSelector string) ([]v1.Pod, error) {
+	clientset, _, err := getClientset()
 	if err != nil {
 		return nil, err
 	}
-
-	clientset, err := kubernetes.NewForConfig(configFromFlags)
-	if err != nil {
-		return nil, err
-	}
-	pods, err := clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{})
+	pods, err := clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: labelSelector,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to list pods in namespace %s: %w", namespace, err)
 	}
@@ -112,7 +223,7 @@ func getPods(ctx context.Context, namespace string) ([]v1.Pod, error) {
 	return pods.Items, nil
 }
 
-func GenerateKubeletSnapshot(_ context.Context, data KubeletSnapshot) (string, error) {
+func GenerateKubeletSnapshot(ctx context.Context, data KubeletSnapshot) (string, error) {
 	kubeletApi := os.Getenv("CR_DAEMON_KUBELET_API")
 	url := fmt.Sprintf("https://%s/checkpoint/%s/%s/%s", kubeletApi, data.Namespace, data.PodName, data.ContainerName)
 
@@ -160,13 +271,19 @@ func GenerateKubeletSnapshot(_ context.Context, data KubeletSnapshot) (string, e
 	tlsConfig := &tls.Config{
 		RootCAs:            certPool,
 		Certificates:       []tls.Certificate{clientTLSCert},
-		InsecureSkipVerify: true,
+		InsecureSkipVerify: config.GetKubeletInsecureSkipVerify(),
 	}
 	tr := &http.Transport{
 		TLSClientConfig: tlsConfig,
 	}
 	client := &http.Client{Transport: tr}
-	resp, err := client.Post(url, "application/json", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
+	if err != nil {
+		return "", fmt.Errorf("failed to build kubelet checkpoint request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := client.Do(req)
 	if err != nil {
 		log.Error().Err(err).
 			Str("namespace", data.Namespace).
@@ -191,7 +308,12 @@ func GenerateKubeletSnapshot(_ context.Context, data KubeletSnapshot) (string, e
 	}
 
 	snapshotResponse := &SnapshotResponse{}
-	json.NewDecoder(resp.Body).Decode(snapshotResponse)
+	if err := json.NewDecoder(resp.Body).Decode(snapshotResponse); err != nil {
+		return "", fmt.Errorf("failed to decode kubelet checkpoint response: %w", err)
+	}
+	if len(snapshotResponse.Items) == 0 || snapshotResponse.Items[0] == "" {
+		return "", fmt.Errorf("kubelet checkpoint response returned no checkpoint file")
+	}
 
 	log.Info().
 		Str("namespace", data.Namespace).
@@ -330,7 +452,7 @@ func GenerateOCIImageFromSnapshotFile(ctx context.Context, snapshot string, data
 		Str("snapshot_file", snapshot).
 		Msg("Building OCI image from snapshot file")
 
-	cmd := exec.Command("buildah", "from", "scratch")
+	cmd := exec.CommandContext(ctx, "buildah", "from", "scratch")
 	output, err := cmd.Output()
 	if err != nil {
 		log.Error().Err(err).Str("service", data.ServiceName).Msg("Failed to run buildah from scratch")
@@ -351,16 +473,23 @@ func GenerateOCIImageFromSnapshotFile(ctx context.Context, snapshot string, data
 	}
 	log.Info().Str("service", data.ServiceName).Str("container_image", data.ContainerImage).Msg("Injected rootfsImageName into config.dump")
 
-	cmd = exec.Command("buildah", "add", newcontainer, snapshot)
+	cmd = exec.CommandContext(ctx, "buildah", "add", newcontainer, snapshot)
 	_, err = cmd.Output()
 	if err != nil {
 		log.Error().Err(err).Str("service", data.ServiceName).Msg("Failed to run buildah add")
 		return "", err
 	}
 
-	imageName := data.ServiceName
-	registryServer := os.Getenv("CR_DAEMON_PRIVATE_REGISTRY_URL")
-	registryImage := fmt.Sprintf("%s/rodrigohmuller/%s:latest", registryServer, imageName)
+	registryServer := config.GetRegistryURL()
+	if registryServer == "" {
+		registryServer = strings.TrimRight(strings.TrimSpace(data.RegistryName), "/")
+	}
+	registryImage := resolveRegistryImage(
+		registryServer,
+		config.GetRegistryNamespace(),
+		data.ServiceName,
+		config.GetRegistryTag(),
+	)
 
 	log.Info().
 		Str("service", data.ServiceName).
@@ -368,7 +497,7 @@ func GenerateOCIImageFromSnapshotFile(ctx context.Context, snapshot string, data
 		Str("container_image", data.ContainerImage).
 		Msg("Setting checkpoint annotations")
 
-	cmd = exec.Command("buildah", "config",
+	cmd = exec.CommandContext(ctx, "buildah", "config",
 		"--annotation=io.kubernetes.cri-o.annotations.checkpoint.name="+data.ContainerName,
 		"--annotation=io.kubernetes.cri-o.annotations.checkpoint.image.name="+data.ContainerImage,
 		newcontainer)
@@ -397,7 +526,8 @@ func GenerateOCIImageFromSnapshotFile(ctx context.Context, snapshot string, data
 		Str("registry_image", registryImage).
 		Msg("Committing image directly to registry")
 
-	cmd = exec.Command("buildah", "commit", "--disable-compression", "--tls-verify=false", "--format", "oci", "--digestfile", digestPath, newcontainer, "docker://"+registryImage)
+	tlsVerifyFlag := "--tls-verify=" + strconv.FormatBool(config.GetRegistryTLSVerify())
+	cmd = exec.CommandContext(ctx, "buildah", "commit", "--disable-compression", tlsVerifyFlag, "--format", "oci", "--digestfile", digestPath, newcontainer, "docker://"+registryImage)
 	if out, cerr := cmd.CombinedOutput(); cerr != nil {
 		log.Error().Err(cerr).Str("service", data.ServiceName).Str("registry_image", registryImage).Str("output", string(out)).Msg("Failed to commit image to registry")
 		return "", cerr

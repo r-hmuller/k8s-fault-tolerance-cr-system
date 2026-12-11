@@ -10,10 +10,13 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/r-hmuller/k8s-cr-daemon/entity"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 )
 
 func createTestTar(t *testing.T, entries map[string][]byte) string {
@@ -201,7 +204,7 @@ func TestResolveImageStorageIDFallsBackToUntagged(t *testing.T) {
 	}
 }
 
-func TestGetPodByNameExtractsMetadataAndTagsBaseImage(t *testing.T) {
+func TestGetPodByNameExtractsMetadataAndTagsPerServiceBaseImage(t *testing.T) {
 	origList := listNamespacePods
 	origTag := tagBaseImage
 	origCrictl := runCrictlInspect
@@ -210,8 +213,11 @@ func TestGetPodByNameExtractsMetadataAndTagsBaseImage(t *testing.T) {
 		tagBaseImage = origTag
 		runCrictlInspect = origCrictl
 	})
+	t.Setenv("CR_DAEMON_BASE_RESTORE_TAG", "")
 
-	listNamespacePods = func(_ context.Context, ns string) ([]v1.Pod, error) {
+	var seenSelector string
+	listNamespacePods = func(_ context.Context, ns, selector string) ([]v1.Pod, error) {
+		seenSelector = selector
 		return []v1.Pod{
 			{
 				ObjectMeta: metav1.ObjectMeta{Name: "other-pod", Namespace: ns},
@@ -221,6 +227,7 @@ func TestGetPodByNameExtractsMetadataAndTagsBaseImage(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{Name: "redis-svc-7d9c", Namespace: ns},
 				Spec:       v1.PodSpec{Containers: []v1.Container{{Name: "redis", Image: "reg/redis:spec"}}},
 				Status: v1.PodStatus{
+					Phase: v1.PodRunning,
 					ContainerStatuses: []v1.ContainerStatus{
 						{
 							Name:    "redis",
@@ -247,14 +254,19 @@ func TestGetPodByNameExtractsMetadataAndTagsBaseImage(t *testing.T) {
 	}
 
 	got, err := GetPodByName(context.Background(), entity.SnapshotRequest{
-		Namespace:   "default",
-		ServiceName: "redis-svc",
+		Namespace:     "default",
+		ServiceName:   "redis-svc",
+		RegistryName:  "10.0.0.1:5000",
+		LabelSelector: "app=redis-svc",
 	})
 	if err != nil {
 		t.Fatalf("GetPodByName error: %v", err)
 	}
-	if got.PodName != "redis-svc-7d9c" || got.ContainerName != "redis" {
-		t.Fatalf("unexpected pod/container: %+v", got)
+	if seenSelector != "app=redis-svc" {
+		t.Fatalf("label selector=%q, want app=redis-svc", seenSelector)
+	}
+	if got.PodName != "redis-svc-7d9c" || got.ContainerName != "redis" || got.RegistryName != "10.0.0.1:5000" {
+		t.Fatalf("unexpected pod/container metadata: %+v", got)
 	}
 	if got.ContainerImage != "reg/redis:running" {
 		t.Fatalf("ContainerImage=%q, want reg/redis:running", got.ContainerImage)
@@ -262,8 +274,122 @@ func TestGetPodByNameExtractsMetadataAndTagsBaseImage(t *testing.T) {
 	if got.ContainerImageID != "local-storage-id" {
 		t.Fatalf("ContainerImageID=%q, want local-storage-id", got.ContainerImageID)
 	}
-	if taggedID != "local-storage-id" || taggedRef != "localhost/kv-test-base:restore" {
+	if taggedID != "local-storage-id" || taggedRef != "localhost/redis-svc-base:restore" {
 		t.Fatalf("unexpected base image tag call: (%q, %q)", taggedID, taggedRef)
+	}
+}
+
+func TestGetPodByNameSelectsNamedContainerAndPrefersRunningPod(t *testing.T) {
+	origList := listNamespacePods
+	origTag := tagBaseImage
+	origCrictl := runCrictlInspect
+	t.Cleanup(func() {
+		listNamespacePods = origList
+		tagBaseImage = origTag
+		runCrictlInspect = origCrictl
+	})
+	t.Setenv("CR_DAEMON_BASE_RESTORE_TAG", "localhost/custom-restore:v1")
+
+	now := metav1.NewTime(time.Now())
+	listNamespacePods = func(_ context.Context, ns, _ string) ([]v1.Pod, error) {
+		return []v1.Pod{
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "whisper-old",
+					Namespace:         ns,
+					DeletionTimestamp: &now,
+				},
+				Spec:   v1.PodSpec{Containers: []v1.Container{{Name: "whisper", Image: "reg/whisper:old"}}},
+				Status: v1.PodStatus{Phase: v1.PodRunning},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "whisper-new", Namespace: ns},
+				Spec: v1.PodSpec{
+					Containers: []v1.Container{
+						{Name: "envoy-sidecar", Image: "envoy:v1"},
+						{Name: "whisper", Image: "reg/whisper:v2"},
+					},
+				},
+				Status: v1.PodStatus{
+					Phase: v1.PodRunning,
+					ContainerStatuses: []v1.ContainerStatus{
+						{Name: "envoy-sidecar", Image: "envoy:v1", ImageID: "sha256:sidecar"},
+						{Name: "whisper", Image: "reg/whisper:v2", ImageID: "sha256:whisperid"},
+					},
+				},
+			},
+		}, nil
+	}
+	runCrictlInspect = func(ref string) ([]byte, error) { return nil, errors.New("skip") }
+	var taggedRef string
+	tagBaseImage = func(_, targetTag string) ([]byte, error) {
+		taggedRef = targetTag
+		return nil, nil
+	}
+
+	got, err := GetPodByName(context.Background(), entity.SnapshotRequest{
+		Namespace:     "ai",
+		ServiceName:   "whisper",
+		ContainerName: "whisper",
+	})
+	if err != nil {
+		t.Fatalf("GetPodByName error: %v", err)
+	}
+	if got.PodName != "whisper-new" {
+		t.Fatalf("expected non-terminating running pod whisper-new, got %q", got.PodName)
+	}
+	if got.ContainerName != "whisper" || got.ContainerImage != "reg/whisper:v2" {
+		t.Fatalf("expected named container whisper, got %+v", got)
+	}
+	if taggedRef != "localhost/custom-restore:v1" {
+		t.Fatalf("expected custom base restore tag override, got %q", taggedRef)
+	}
+
+	if _, err := GetPodByName(context.Background(), entity.SnapshotRequest{
+		Namespace:     "ai",
+		ServiceName:   "whisper",
+		ContainerName: "does-not-exist",
+	}); err == nil {
+		t.Fatal("expected error when requested container name does not exist in pod")
+	}
+}
+
+func TestResolveRegistryImage(t *testing.T) {
+	if got := resolveRegistryImage("10.10.1.3:5000/", "", "redis", ""); got != "10.10.1.3:5000/redis:latest" {
+		t.Fatalf("got %q, want 10.10.1.3:5000/redis:latest", got)
+	}
+	if got := resolveRegistryImage("10.10.1.3:5000/", "/team-a/", "whisper", "ckpt-1"); got != "10.10.1.3:5000/team-a/whisper:ckpt-1" {
+		t.Fatalf("got %q, want 10.10.1.3:5000/team-a/whisper:ckpt-1", got)
+	}
+}
+
+func TestGetClientsetReusesCachedInstance(t *testing.T) {
+	origBuild := buildClientsetFn
+	resetCachedClientset()
+	t.Cleanup(func() {
+		buildClientsetFn = origBuild
+		resetCachedClientset()
+	})
+
+	builds := 0
+	buildClientsetFn = func() (kubernetes.Interface, *rest.Config, error) {
+		builds++
+		return &kubernetes.Clientset{}, &rest.Config{}, nil
+	}
+
+	cs1, _, err := getClientset()
+	if err != nil {
+		t.Fatalf("first getClientset error: %v", err)
+	}
+	cs2, _, err := getClientset()
+	if err != nil {
+		t.Fatalf("second getClientset error: %v", err)
+	}
+	if builds != 1 {
+		t.Fatalf("expected clientset to be built once and reused, got %d builds", builds)
+	}
+	if cs1 != cs2 {
+		t.Fatal("expected identical cached clientset instance")
 	}
 }
 
@@ -271,7 +397,7 @@ func TestGetPodByNameNotFound(t *testing.T) {
 	origList := listNamespacePods
 	t.Cleanup(func() { listNamespacePods = origList })
 
-	listNamespacePods = func(_ context.Context, _ string) ([]v1.Pod, error) {
+	listNamespacePods = func(_ context.Context, _, _ string) ([]v1.Pod, error) {
 		return []v1.Pod{}, nil
 	}
 

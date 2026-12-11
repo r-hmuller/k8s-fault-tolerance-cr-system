@@ -6,12 +6,11 @@ import (
 	"os"
 	"sync"
 
-	"github.com/containerd/containerd/namespaces"
 	"github.com/rs/zerolog/log"
 
+	pb "github.com/r-hmuller/k8s-fault-tolerance-cr-system/api/snapshotpb"
 	"github.com/r-hmuller/k8s-cr-daemon/config"
 	"github.com/r-hmuller/k8s-cr-daemon/entity"
-	pb "github.com/r-hmuller/k8s-cr-daemon/protos"
 	"github.com/r-hmuller/k8s-cr-daemon/snapshot"
 	"google.golang.org/grpc"
 )
@@ -46,6 +45,8 @@ func (s *server) Create(_ context.Context, in *pb.CreateSnapshotRequest) (*pb.Ac
 		RegistryName:       in.RegistryName,
 		LatestRequest:      in.LatestRequest,
 		SnapshotGeneration: in.SnapshotGeneration,
+		ContainerName:      in.ContainerName,
+		LabelSelector:      in.LabelSelector,
 	}
 	return &pb.AckResponse{Response: true, Error: ""}, nil
 }
@@ -53,8 +54,7 @@ func (s *server) Create(_ context.Context, in *pb.CreateSnapshotRequest) (*pb.Ac
 func main() {
 	config.CheckConfig()
 
-	namespace := "default"
-	ctx := namespaces.WithNamespace(context.Background(), namespace)
+	ctx := context.Background()
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go listenGrpcServer()

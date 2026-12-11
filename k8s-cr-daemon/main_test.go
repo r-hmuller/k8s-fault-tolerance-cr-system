@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
+	pb "github.com/r-hmuller/k8s-fault-tolerance-cr-system/api/snapshotpb"
 	"github.com/r-hmuller/k8s-cr-daemon/entity"
-	pb "github.com/r-hmuller/k8s-cr-daemon/protos"
 )
 
 func TestCreateRejectsMissingRequiredFields(t *testing.T) {
@@ -49,6 +49,8 @@ func TestCreateEnqueuesSnapshotWithGeneration(t *testing.T) {
 		RegistryName:       "reg.local",
 		LatestRequest:      1234,
 		SnapshotGeneration: 9,
+		ContainerName:      "redis-main",
+		LabelSelector:      "app=redis",
 	})
 	if err != nil {
 		t.Fatalf("Create error: %v", err)
@@ -59,7 +61,8 @@ func TestCreateEnqueuesSnapshotWithGeneration(t *testing.T) {
 
 	got := <-ch
 	if got.Namespace != "prod" || got.ServiceName != "redis" || got.RegistryName != "reg.local" ||
-		got.LatestRequest != 1234 || got.SnapshotGeneration != 9 {
+		got.LatestRequest != 1234 || got.SnapshotGeneration != 9 ||
+		got.ContainerName != "redis-main" || got.LabelSelector != "app=redis" {
 		t.Fatalf("unexpected enqueued SnapshotRequest: %+v", got)
 	}
 }

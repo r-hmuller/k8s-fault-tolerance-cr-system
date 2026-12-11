@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	pb "github.com/r-hmuller/k8s-cr-daemon/protos"
+	pb "github.com/r-hmuller/k8s-fault-tolerance-cr-system/api/snapshotpb"
 
 	"github.com/r-hmuller/k8s-cr-daemon/config"
 	"github.com/r-hmuller/k8s-cr-daemon/entity"

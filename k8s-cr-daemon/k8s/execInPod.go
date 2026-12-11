@@ -2,20 +2,15 @@ package k8s
 
 import (
 	"context"
+	"os"
+
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/remotecommand"
-	"os"
 )
 
 func ExecInPod(ctx context.Context, namespace, podName, containerName string, command []string) error {
-	config, err := rest.InClusterConfig()
-	if err != nil {
-		return err
-	}
-	clientset, err := kubernetes.NewForConfig(config)
+	clientset, restCfg, err := getClientset()
 	if err != nil {
 		return err
 	}
@@ -34,14 +29,13 @@ func ExecInPod(ctx context.Context, namespace, podName, containerName string, co
 			TTY:       false,
 		}, metav1.ParameterCodec)
 
-	exec, err := remotecommand.NewSPDYExecutor(config, "POST", req.URL())
+	executor, err := remotecommand.NewSPDYExecutor(restCfg, "POST", req.URL())
 	if err != nil {
 		return err
 	}
 
-	err = exec.Stream(remotecommand.StreamOptions{
+	return executor.StreamWithContext(ctx, remotecommand.StreamOptions{
 		Stdout: os.Stdout,
 		Stderr: os.Stderr,
 	})
-	return err
 }

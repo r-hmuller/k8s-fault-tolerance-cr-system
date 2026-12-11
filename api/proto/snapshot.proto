@@ -1,5 +1,6 @@
 syntax = "proto3";
-option go_package = "github.com/r-hmuller/k8s-cr-daemon/snapshot_rpc";
+
+option go_package = "github.com/r-hmuller/k8s-fault-tolerance-cr-system/api/snapshotpb";
 
 package protos;
 
@@ -15,6 +16,8 @@ message CreateSnapshotRequest {
   string registryName = 3;
   uint64 latestRequest = 4;
   uint64 snapshotGeneration = 5;
+  string containerName = 6;
+  string labelSelector = 7;
 }
 
 message DumpFrozenRequest {
@@ -35,9 +38,10 @@ message ReplySnapshotRequest {
   uint64 latestRequest = 5;
   uint64 snapshotGeneration = 6;
   string imageDigest = 7;
+  int64 artifactSizeBytes = 8;
 }
 
-message AckResponse{
+message AckResponse {
   bool response = 1;
   string error = 2;
 }
