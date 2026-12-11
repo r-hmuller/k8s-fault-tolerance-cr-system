@@ -11,7 +11,9 @@ import (
 	"github.com/rs/zerolog/log"
 	"google.golang.org/grpc"
 	"interceptor-grpc/config"
-	"interceptor-grpc/protos"
+
+	failurepb "github.com/r-hmuller/k8s-fault-tolerance-cr-system/api/failurepb"
+	snapshotpb "github.com/r-hmuller/k8s-fault-tolerance-cr-system/api/snapshotpb"
 )
 
 var IsRunningPendingRequestQueue atomic.Bool
@@ -131,11 +133,11 @@ func RegisterDrainConnectionsCallback(fn func()) {
 }
 
 type server struct {
-	protos.UnimplementedFailureServiceServer
-	protos.UnimplementedSnapshotRPCServiceServer
+	failurepb.UnimplementedFailureServiceServer
+	snapshotpb.UnimplementedSnapshotRPCServiceServer
 }
 
-func (s *server) StopRequests(_ context.Context, _ *protos.RestoreRequest) (*protos.RestoreResponse, error) {
+func (s *server) StopRequests(_ context.Context, _ *failurepb.RestoreRequest) (*failurepb.RestoreResponse, error) {
 	IsContainerUnavailable.Store(true)
 	IsRestoringSnapshot.Store(true)
 	// Aguarda todos os requests em voo terminarem, depois drena o pool de conexões
@@ -144,17 +146,17 @@ func (s *server) StopRequests(_ context.Context, _ *protos.RestoreRequest) (*pro
 	if drainConnectionsCallback != nil {
 		drainConnectionsCallback()
 	}
-	return &protos.RestoreResponse{Message: true}, nil
+	return &failurepb.RestoreResponse{Message: true}, nil
 }
 
-func (s *server) ReprocessRequests(_ context.Context, _ *protos.RestoreRequest) (*protos.RestoreResponse, error) {
+func (s *server) ReprocessRequests(_ context.Context, _ *failurepb.RestoreRequest) (*failurepb.RestoreResponse, error) {
 	n := ReplayBufferedRequests()
 	log.Info().Int("replayed", n).Msg("ReprocessRequests: buffered requests queued for replay")
 
 	IsRestoringSnapshot.Store(false)
 	IsContainerUnavailable.Store(false)
 
-	return &protos.RestoreResponse{Message: true}, nil
+	return &failurepb.RestoreResponse{Message: true}, nil
 }
 
 // ReplayBufferedRequests re-enfileira (via callback do interceptor) todas as
@@ -180,7 +182,7 @@ func ReplayBufferedRequests() int {
 	return len(reprocessableRequests)
 }
 
-func (s *server) DumpFrozen(_ context.Context, req *protos.DumpFrozenRequest) (*protos.AckResponse, error) {
+func (s *server) DumpFrozen(_ context.Context, req *snapshotpb.DumpFrozenRequest) (*snapshotpb.AckResponse, error) {
 	log.Info().
 		Str("status", req.Status).
 		Str("service", req.ServiceName).
@@ -195,7 +197,7 @@ func (s *server) DumpFrozen(_ context.Context, req *protos.DumpFrozenRequest) (*
 			Uint64("received_generation", req.SnapshotGeneration).
 			Uint64("active_generation", activeSnapshotGen.Load()).
 			Msg("Ignoring stale DumpFrozen callback")
-		return &protos.AckResponse{Response: true, Error: ""}, nil
+		return &snapshotpb.AckResponse{Response: true, Error: ""}, nil
 	}
 
 	if req.Status == "frozen" {
@@ -220,10 +222,10 @@ func (s *server) DumpFrozen(_ context.Context, req *protos.DumpFrozenRequest) (*
 			Msg("Dump freeze failed: buffered requests stay reprocessable")
 	}
 
-	return &protos.AckResponse{Response: true, Error: ""}, nil
+	return &snapshotpb.AckResponse{Response: true, Error: ""}, nil
 }
 
-func (s *server) Reply(_ context.Context, replySnapshot *protos.ReplySnapshotRequest) (*protos.AckResponse, error) {
+func (s *server) Reply(_ context.Context, replySnapshot *snapshotpb.ReplySnapshotRequest) (*snapshotpb.AckResponse, error) {
 	log.Info().
 		Str("status", replySnapshot.SnapshotStatus).
 		Str("service", replySnapshot.ServiceName).
@@ -238,7 +240,7 @@ func (s *server) Reply(_ context.Context, replySnapshot *protos.ReplySnapshotReq
 			Uint64("received_generation", replySnapshot.SnapshotGeneration).
 			Uint64("active_generation", activeSnapshotGen.Load()).
 			Msg("Ignoring stale Reply callback")
-		return &protos.AckResponse{Response: true, Error: ""}, nil
+		return &snapshotpb.AckResponse{Response: true, Error: ""}, nil
 	}
 
 	// Só um snapshot publicado contém as requisições de forma durável. Num
@@ -265,7 +267,7 @@ func (s *server) Reply(_ context.Context, replySnapshot *protos.ReplySnapshotReq
 
 	log.Info().Msg("Snapshot cycle finalized")
 
-	return &protos.AckResponse{Response: true, Error: ""}, nil
+	return &snapshotpb.AckResponse{Response: true, Error: ""}, nil
 }
 
 func IsUnavailable() bool {
@@ -296,8 +298,8 @@ func RunGRPCServer() {
 	}
 
 	s := grpc.NewServer()
-	protos.RegisterFailureServiceServer(s, &server{})
-	protos.RegisterSnapshotRPCServiceServer(s, &server{})
+	failurepb.RegisterFailureServiceServer(s, &server{})
+	snapshotpb.RegisterSnapshotRPCServiceServer(s, &server{})
 	if err := s.Serve(lis); err != nil {
 		log.Fatal().Err(err).Msg("Failed to serve gRPC")
 	}

@@ -1,6 +1,7 @@
 package heartbeat
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -56,141 +57,168 @@ const canaryKey = "999999999"
 // antigo e o buffer pós-snapshot precisa de replay.
 var lastCanary uint64
 
-// canaryMu serializa checkCanary: ele roda no loop do canário e, agora, também
-// ao fim de cada snapshot (Reply). Sem isso, uma leitura obsoleta de um poderia
-// ser comparada com o lastCanary já avançado pelo outro e virar falsa regressão
-// (replay espúrio).
+// canaryMu serializa checkCanary: ele roda no loop do detector e também ao fim
+// de cada snapshot. Sem isso, uma leitura obsoleta de um poderia ser comparada
+// com o lastCanary já avançado pelo outro e virar falsa regressão.
 var canaryMu sync.Mutex
 
+// healthState encapsulates the liveness probe state machine so its transitions
+// can be verified cleanly without live sockets.
+type healthState struct {
+	failed             int
+	succeeded          int
+	consecutiveRefused int
+}
+
+func (h *healthState) resetForSnapshot() {
+	h.failed = 0
+	h.succeeded = 0
+}
+
+func (h *healthState) handleProbe(statusCode int, err error, inGrace bool) {
+	if err != nil {
+		h.succeeded = 0
+		if errors.Is(err, syscall.EADDRNOTAVAIL) {
+			// Esgotamento de portas efêmeras LOCAIS (o interceptor é o
+			// cliente das conexões upstream): não diz nada sobre o backend
+			// — não conta nem como morte nem como saturação dele.
+			log.Warn().Msg("Health check failed: local ephemeral port exhaustion")
+			return
+		}
+		if errors.Is(err, syscall.ECONNREFUSED) {
+			// Pod morto de verdade (kube-proxy rejeita sem endpoints).
+			// Refused é inequívoco: 2 consecutivos bastam pra fechar o
+			// gate (~10s) — esperar 6 deixava a outage inteira desprotegida
+			// quando o pod restaurava rápido (medido no v5: gate nem fechou).
+			h.consecutiveRefused++
+			if h.consecutiveRefused >= 2 {
+				// Morte confirmada => restore vem aí => exige veredito do
+				// detector antes de reabrir.
+				crController.CanaryVerdictPending.Store(true)
+				crController.IsContainerUnavailable.Store(true)
+			}
+			return
+		}
+		// Timeout/reset/etc: dentro da janela de flush é saturação
+		// esperada (fechar amplificaria); fora dela, um streak longo é
+		// morte que não conseguimos ver como refused — fecha o gate.
+		if !inGrace {
+			h.failed++
+			if h.failed > 5 {
+				crController.CanaryVerdictPending.Store(true)
+				crController.IsContainerUnavailable.Store(true)
+			}
+		}
+		return
+	}
+
+	h.consecutiveRefused = 0
+	if statusCode > 299 {
+		h.succeeded = 0
+		if !inGrace {
+			// Erro de aplicação fora da janela de flush: conta.
+			h.failed++
+		}
+	} else {
+		h.succeeded++
+		h.failed = 0
+	}
+
+	if h.failed > 5 {
+		crController.CanaryVerdictPending.Store(true)
+		crController.IsContainerUnavailable.Store(true)
+	}
+	if h.succeeded > 5 && crController.CanaryVerdictPending.Load() {
+		// Health saudável mas o detector ainda não deu veredito desde o
+		// fechamento: gate continua fechado até o veredito (ordem
+		// restore -> veredito -> replay -> tráfego).
+		log.Warn().Msg("Gate reopen waiting for recovery detector verdict")
+	}
+	if h.succeeded > 5 && !crController.CanaryVerdictPending.Load() {
+		// Transição indisponível -> disponível: só libera o tráfego. O
+		// replay fica exclusivamente com o detector de regressão para evitar
+		// falso-positivo em flush de backlog ou replay duplicado.
+		if crController.IsContainerUnavailable.Load() {
+			log.Warn().Msg("Recovery detected by heartbeat: unblocking traffic (replay delegated to recovery detector)")
+		}
+		crController.IsContainerUnavailable.Store(false)
+	}
+}
+
 func Monitor() {
-	// This function should be called in a go routine
-	// It should monitor the heartbeat of the interceptor
-	// If the interceptor is not responding, it should restart the interceptor
-	path := config.GetHeartBeatPath()
+	path := strings.TrimLeft(config.GetHeartBeatPath(), "/")
 	applicationURL := strings.TrimRight(config.GetApplicationURL(), "/")
 	fullPath := applicationURL + "/" + path
-	// Make a request to the interceptor
-	numberRequestsFailed := 0
-	numberRequestsSuccess := 0
-	consecutiveRefused := 0
 
-	// Ao concluir um snapshot, avança o canário antes de liberar o tráfego
-	// (fecha a janela cega entre o snapshot e o próximo tick do canário).
+	detector := NewRecoveryDetector(config.GetRecoveryDetectorMode(), applicationURL)
+	log.Info().Str("detector", detector.Name()).Str("health_url", fullPath).Msg("Starting heartbeat monitor")
+
+	// Ao concluir um snapshot (DumpFrozen / Reply), notifica o detector antes
+	// de liberar o tráfego (no modo canário, fecha a janela cega).
 	crController.RegisterSnapshotCompletedHook(func() {
-		if checkCanary(applicationURL) {
+		if detector.OnSnapshotCompleted(context.Background()) {
 			crController.Metrics.CanaryAdvanceOK.Add(1)
 			return
 		}
 		crController.Metrics.CanaryAdvanceFailed.Add(1)
-		log.Warn().Msg("Canary not advanced after snapshot: a crash before the next canary tick would go undetected")
+		log.Warn().Str("detector", detector.Name()).Msg("Recovery detector snapshot hook failed")
 	})
 
-	// O canário roda em loop PRÓPRIO: no loop único, um canaryGet lento
-	// (até 30s sob flush) atrasava os ticks de health — janelas de outage
-	// podiam passar com 1 só refused (gate não fechava) e o veredito do
-	// canário ficava preso atrás do health.
-	go canaryLoop(applicationURL)
+	// O detector roda em loop PRÓPRIO, independente do health, para que
+	// leituras lentas não atrasem a detecção de indisponibilidade.
+	go detectorLoop(context.Background(), detector)
 
+	state := &healthState{}
 	tick := time.Tick(5 * time.Second)
 	for range tick {
-		// #E: skip enquanto snapshot/restore esta acontecendo. CRIU congela o backend
-		// durante o dump, fazendo /health retornar timeout/erro -- contar como falha
-		// abriria o circuito falsamente.
+		// Skip enquanto snapshot/restore está acontecendo: CRIU congela o
+		// backend durante o dump, fazendo /health retornar timeout/erro.
 		if crController.IsDoingSnapshot.Load() || crController.IsRestoringSnapshot.Load() {
-			numberRequestsFailed = 0
-			numberRequestsSuccess = 0
+			state.resetForSnapshot()
 			continue
 		}
 		resp, err := hbClient.Get(fullPath)
 		if err != nil {
-			numberRequestsSuccess = 0
-			if errors.Is(err, syscall.EADDRNOTAVAIL) {
-				// Esgotamento de portas efêmeras LOCAIS (o interceptor é o
-				// cliente das conexões upstream): não diz nada sobre o backend
-				// — não conta nem como morte nem como saturação dele.
-				log.Warn().Msg("Health check failed: local ephemeral port exhaustion")
-				continue
-			}
-			if errors.Is(err, syscall.ECONNREFUSED) {
-				// Pod morto de verdade (kube-proxy rejeita sem endpoints).
-				// Refused é inequívoco: 2 consecutivos bastam pra fechar o
-				// gate (~10s) — esperar 6 deixava a outage inteira desprotegida
-				// quando o pod restaurava rápido (medido no v5: gate nem fechou).
-				consecutiveRefused++
-				if consecutiveRefused >= 2 {
-					// Morte confirmada => restore vem aí => regressão de estado
-					// é certa: exige veredito do canário antes de reabrir.
-					crController.CanaryVerdictPending.Store(true)
-					crController.IsContainerUnavailable.Store(true)
-				}
-			}
-			// Timeout/reset/etc: dentro da janela de flush é saturação
-			// esperada (fechar amplificaria); fora dela, um streak longo é
-			// morte que não conseguimos ver como refused (ex.: porta esgotada
-			// mascarando o refused — medido) — fecha o gate.
-			if !errors.Is(err, syscall.ECONNREFUSED) && !inFlushGrace() {
-				numberRequestsFailed++
-				if numberRequestsFailed > 5 {
-					crController.CanaryVerdictPending.Store(true)
-					crController.IsContainerUnavailable.Store(true)
-				}
-			}
+			state.handleProbe(0, err, inFlushGrace())
 			continue
 		}
 		_, _ = io.ReadAll(resp.Body)
 		resp.Body.Close()
-		consecutiveRefused = 0
-		if resp.StatusCode > 299 {
-			numberRequestsSuccess = 0
-			if !inFlushGrace() {
-				// Erro de aplicação fora da janela de flush: conta.
-				numberRequestsFailed++
-			}
-		} else {
-			numberRequestsSuccess++
-			numberRequestsFailed = 0
-		}
-		if numberRequestsFailed > 5 {
-			crController.CanaryVerdictPending.Store(true)
-			crController.IsContainerUnavailable.Store(true)
-		}
-		if numberRequestsSuccess > 5 && crController.CanaryVerdictPending.Load() {
-			// Health saudável mas o canário ainda não deu veredito desde o
-			// fechamento: gate continua fechado até o veredito (ordem
-			// restore -> veredito -> replay -> tráfego).
-			log.Warn().Msg("Gate reopen waiting for canary verdict")
-		}
-		if numberRequestsSuccess > 5 && !crController.CanaryVerdictPending.Load() {
-			// Transição indisponível -> disponível: só libera o tráfego. O
-			// replay fica EXCLUSIVAMENTE com o canário: a transição dispara em
-			// falso-positivo (flush de backlog derruba o /health sem restore
-			// nenhum) e, num restore real, dispara DEPOIS do canário, re-
-			// enfileirando o que o replay já re-registrou no buffer —
-			// amplificação (medido: 173K do canário + 197K da transição).
-			if crController.IsContainerUnavailable.Load() {
-				log.Warn().Msg("Recovery detected by heartbeat: unblocking traffic (replay delegated to canary)")
-			}
-			crController.IsContainerUnavailable.Store(false)
-		}
-
+		state.handleProbe(resp.StatusCode, nil, inFlushGrace())
 	}
 }
 
-// canaryLoop roda o canário de regressão em ritmo próprio, independente do
-// health (um canaryGet lento não pode atrasar a detecção de morte). Todo
-// restore real regride o contador (monotônico, escrito a cada tick; o
-// checkpoint é sempre mais velho); flush/overload não regride => sem
-// falso-positivo. Lê MESMO com o gate fechado: o veredito antes da reabertura
-// enfileira o replay na frente do tráfego represado.
-func canaryLoop(appURL string) {
+func detectorLoop(ctx context.Context, detector RecoveryDetector) {
 	tick := time.Tick(5 * time.Second)
 	for range tick {
-		// kv congelado durante o dump: leitura seria timeout inútil.
+		// Backend congelado durante o dump ou em restore coordenado.
 		if crController.IsDoingSnapshot.Load() || crController.IsRestoringSnapshot.Load() {
 			continue
 		}
-		checkCanary(appURL)
+		runDetectorCheck(ctx, detector)
 	}
+}
+
+// runDetectorCheck executes one regression check cycle and applies the verdict:
+//   - VerdictUnknown / err: keeps CanaryVerdictPending set so the gate stays closed.
+//   - VerdictRegression: triggers stateRegressionRecovery BEFORE clearing CanaryVerdictPending.
+//   - VerdictClean: clears CanaryVerdictPending so the gate and snapshotter may proceed.
+func runDetectorCheck(ctx context.Context, detector RecoveryDetector) bool {
+	verdict, err := detector.Check(ctx)
+	if err != nil {
+		log.Warn().Err(err).Str("detector", detector.Name()).Msg("Recovery detector check failed")
+		return false
+	}
+	if verdict == VerdictUnknown {
+		return false
+	}
+	if verdict == VerdictRegression {
+		stateRegressionRecovery()
+	}
+	if crController.CanaryVerdictPending.Swap(false) {
+		log.Warn().Str("detector", detector.Name()).Msg("Recovery detector verdict delivered: gate may reopen")
+	}
+	return true
 }
 
 // checkCanary lê o canário no backend e compara com o último valor escrito.
@@ -203,30 +231,24 @@ func checkCanary(appURL string) bool {
 
 	cur, found, err := canaryGet(appURL)
 	if err != nil {
-		// Instrumentação: leituras falhando em série são exatamente o que
-		// atrasa o veredito (e mantém o gate fechado) — precisa ser visível.
 		log.Warn().Err(err).Msg("Canary read failed")
 		return false
 	}
 	if found {
 		if lastCanary == 0 {
-			// Interceptor (re)iniciou: adota o valor existente como base.
 			lastCanary = cur
 		} else if cur < lastCanary {
 			stateRegressionRecovery()
 		}
 	} else if lastCanary > 0 {
-		// Canário sumiu: restore pra um checkpoint anterior à sua criação.
 		stateRegressionRecovery()
 	}
-	// Leitura completou: temos um veredito (limpo ou regressão+replay) — o
-	// gate pode reabrir e o snapshotter pode voltar a rodar.
 	if crController.CanaryVerdictPending.Swap(false) {
 		log.Warn().Msg("Canary verdict delivered: gate may reopen")
 	}
 	lastCanary++
 	if err := canaryPost(appURL, lastCanary); err != nil {
-		lastCanary-- // não conseguiu gravar: não avança a régua
+		lastCanary--
 		return false
 	}
 	return true
@@ -236,7 +258,7 @@ func checkCanary(appURL string) bool {
 // pós-snapshot e libera — os replays drenam antes das requests novas.
 func stateRegressionRecovery() {
 	log.Warn().Uint64("last_canary", lastCanary).
-		Msg("State regression detected (canary rolled back): backend restored from older checkpoint")
+		Msg("State regression detected: backend restored from older checkpoint")
 	crController.IsContainerUnavailable.Store(true)
 	crController.Metrics.StateRegressions.Add(1)
 	// Requests that passed the gate just before it closed are still running;
@@ -266,7 +288,6 @@ func canaryGet(appURL string) (uint64, bool, error) {
 	v := strings.Trim(strings.TrimSpace(string(body)), "\"")
 	n, parseErr := strconv.ParseUint(v, 10, 64)
 	if parseErr != nil {
-		// Valor ilegível: não dá pra raciocinar sobre regressão neste tick.
 		return 0, false, parseErr
 	}
 	return n, true, nil

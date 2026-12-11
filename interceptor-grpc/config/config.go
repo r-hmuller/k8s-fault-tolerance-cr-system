@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -216,4 +217,34 @@ func GetSnapshotDrainTimeout() int {
 		return 30
 	}
 	return n
+}
+
+// GetRecoveryDetectorMode returns how state regression / backend restarts are
+// detected: "k8s" (Kubernetes Pod UID/containerID), "canary" (legacy kv-test
+// key), or "none" (external controller via gRPC). Defaults to "canary" when
+// unset for backwards compatibility with existing kv-test deployments.
+func GetRecoveryDetectorMode() string {
+	mode := strings.ToLower(strings.TrimSpace(os.Getenv("RECOVERY_DETECTOR_MODE")))
+	switch mode {
+	case "k8s", "canary", "none":
+		return mode
+	default:
+		return "canary"
+	}
+}
+
+func GetTargetContainerName() string {
+	return strings.TrimSpace(os.Getenv("TARGET_CONTAINER_NAME"))
+}
+
+func GetTargetLabelSelector() string {
+	return strings.TrimSpace(os.Getenv("TARGET_LABEL_SELECTOR"))
+}
+
+func GetK8sAPIURL() string {
+	return strings.TrimRight(strings.TrimSpace(os.Getenv("K8S_API_URL")), "/")
+}
+
+func GetK8sBearerToken() string {
+	return strings.TrimSpace(os.Getenv("K8S_BEARER_TOKEN"))
 }

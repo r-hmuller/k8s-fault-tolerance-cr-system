@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"interceptor-grpc/config"
-	"interceptor-grpc/protos"
+	protos "github.com/r-hmuller/k8s-fault-tolerance-cr-system/api/snapshotpb"
 )
 
 func isReprocessable(num uint64) bool {

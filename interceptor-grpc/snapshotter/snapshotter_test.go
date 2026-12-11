@@ -9,7 +9,7 @@ import (
 	"interceptor-grpc/config"
 	"interceptor-grpc/crController"
 	"interceptor-grpc/interceptor"
-	"interceptor-grpc/protos"
+	protos "github.com/r-hmuller/k8s-fault-tolerance-cr-system/api/snapshotpb"
 )
 
 func resetSnapshotterTestState(t *testing.T) {
@@ -38,6 +38,8 @@ func TestGenerateSnapshotDrainsInFlightAndSendsGeneration(t *testing.T) {
 	t.Setenv("REGISTRY_NAME", "reg")
 	t.Setenv("NAMESPACE", "default")
 	t.Setenv("SNAPSHOT_DRAIN_TIMEOUT", "5")
+	t.Setenv("TARGET_CONTAINER_NAME", "redis-main")
+	t.Setenv("TARGET_LABEL_SELECTOR", "app=redis-svc")
 
 	reqNum := config.SaveRequestToBuffer(config.RequestData{Method: "POST", Path: "/k"})
 	config.UpdateRequestToProcessed(reqNum)
@@ -86,6 +88,9 @@ func TestGenerateSnapshotDrainsInFlightAndSendsGeneration(t *testing.T) {
 
 	if got.SnapshotGeneration != gen {
 		t.Fatalf("SnapshotGeneration=%d, want %d", got.SnapshotGeneration, gen)
+	}
+	if got.ContainerName != "redis-main" || got.LabelSelector != "app=redis-svc" {
+		t.Fatalf("expected target container/selector propagation, got (%q, %q)", got.ContainerName, got.LabelSelector)
 	}
 	if got.ServiceName != "redis-svc" || got.Namespace != "default" || got.RegistryName != "reg" {
 		t.Fatalf("unexpected CreateSnapshotRequest metadata: %+v", got)

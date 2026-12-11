@@ -5,7 +5,7 @@ import (
 	"interceptor-grpc/config"
 	"interceptor-grpc/crController"
 	"interceptor-grpc/interceptor"
-	"interceptor-grpc/protos"
+	protos "github.com/r-hmuller/k8s-fault-tolerance-cr-system/api/snapshotpb"
 	"sync/atomic"
 	"time"
 
@@ -127,6 +127,8 @@ func generateSnapshot(ctx context.Context, gen uint64) {
 		Namespace:          config.GetNamespace(),
 		LatestRequest:      config.GetLatestRequestNumber(),
 		SnapshotGeneration: gen,
+		ContainerName:      config.GetTargetContainerName(),
+		LabelSelector:      config.GetTargetLabelSelector(),
 	}
 
 	log.Info().
