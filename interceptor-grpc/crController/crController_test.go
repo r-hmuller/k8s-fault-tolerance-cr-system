@@ -126,3 +126,207 @@ func TestReplyCountsSnapshots(t *testing.T) {
 		t.Fatal("snapshot counters were not updated")
 	}
 }
+
+func TestTwoPhaseDumpFrozenReleasesTrafficWithoutMarkingSnapshoted(t *testing.T) {
+	var hookCalls int
+	var gateClosedInHook bool
+	RegisterSnapshotCompletedHook(func() {
+		hookCalls++
+		gateClosedInHook = IsDoingSnapshot.Load()
+	})
+	t.Cleanup(func() {
+		RegisterSnapshotCompletedHook(func() {})
+		ReleaseSnapshotCycle()
+		activeSnapshotGen.Store(0)
+	})
+
+	reqBeforeCut := config.SaveRequestToBuffer(config.RequestData{Method: "POST", Path: "/before"})
+	config.UpdateRequestToProcessed(reqBeforeCut)
+
+	gen := uint64(42)
+	BeginSnapshot(gen)
+	IsDoingSnapshot.Store(true)
+	config.SnapshotLock.Lock()
+	config.IsSnapshotBeingTaken = true
+	config.SnapshotLock.Unlock()
+
+	srv := &server{}
+	if _, err := srv.DumpFrozen(context.Background(), &protos.DumpFrozenRequest{
+		Status:             "frozen",
+		LatestRequest:      reqBeforeCut,
+		SnapshotGeneration: gen,
+		FreezeDurationMs:   1450,
+	}); err != nil {
+		t.Fatalf("DumpFrozen returned error: %v", err)
+	}
+
+	if IsDoingSnapshot.Load() {
+		t.Fatal("DumpFrozen(frozen) must release traffic gate")
+	}
+	if !IsPublishingSnapshot.Load() {
+		t.Fatal("DumpFrozen(frozen) must keep IsPublishingSnapshot set until Reply")
+	}
+	config.SnapshotLock.Lock()
+	stillTaking := config.IsSnapshotBeingTaken
+	config.SnapshotLock.Unlock()
+	if !stillTaking {
+		t.Fatal("DumpFrozen(frozen) must keep IsSnapshotBeingTaken set until Reply")
+	}
+	if !isReprocessable(reqBeforeCut) {
+		t.Fatalf("request %d must remain reprocessable until artifact is published", reqBeforeCut)
+	}
+	if hookCalls != 1 || !gateClosedInHook {
+		t.Fatalf("hookCalls=%d gateClosedInHook=%v, want 1 and true", hookCalls, gateClosedInHook)
+	}
+	if Metrics.LastFreezeDurationMs.Load() != 1450 {
+		t.Fatalf("LastFreezeDurationMs=%d, want 1450", Metrics.LastFreezeDurationMs.Load())
+	}
+
+	// Nova escrita chega enquanto buildah/push roda em segundo plano.
+	reqDuringUpload := config.SaveRequestToBuffer(config.RequestData{Method: "POST", Path: "/during-upload"})
+	config.UpdateRequestToProcessed(reqDuringUpload)
+
+	if _, err := srv.Reply(context.Background(), &protos.ReplySnapshotRequest{
+		SnapshotStatus:     "completed",
+		LatestRequest:      reqBeforeCut,
+		SnapshotGeneration: gen,
+		ImageDigest:        "sha256:deadbeef",
+	}); err != nil {
+		t.Fatalf("Reply returned error: %v", err)
+	}
+
+	if isReprocessable(reqBeforeCut) {
+		t.Fatalf("request %d should be Snapshoted after Reply(completed)", reqBeforeCut)
+	}
+	if !isReprocessable(reqDuringUpload) {
+		t.Fatalf("request %d arrived after cut and must remain reprocessable", reqDuringUpload)
+	}
+	if GetLatestSnapshotDigest() != "sha256:deadbeef" {
+		t.Fatalf("latest digest=%q, want sha256:deadbeef", GetLatestSnapshotDigest())
+	}
+	if IsPublishingSnapshot.Load() {
+		t.Fatal("IsPublishingSnapshot must be cleared after Reply")
+	}
+	if hookCalls != 1 {
+		t.Fatalf("canary hook ran %d times across 2 phases, want 1", hookCalls)
+	}
+}
+
+func TestTwoPhasePublishFailureAfterDumpFrozenKeepsRequestsReprocessable(t *testing.T) {
+	t.Cleanup(func() {
+		ReleaseSnapshotCycle()
+		activeSnapshotGen.Store(0)
+	})
+
+	num := config.SaveRequestToBuffer(config.RequestData{Method: "POST", Path: "/publish-fail"})
+	config.UpdateRequestToProcessed(num)
+
+	gen := uint64(43)
+	BeginSnapshot(gen)
+	IsDoingSnapshot.Store(true)
+	config.SnapshotLock.Lock()
+	config.IsSnapshotBeingTaken = true
+	config.SnapshotLock.Unlock()
+
+	srv := &server{}
+	if _, err := srv.DumpFrozen(context.Background(), &protos.DumpFrozenRequest{
+		Status:             "frozen",
+		LatestRequest:      num,
+		SnapshotGeneration: gen,
+	}); err != nil {
+		t.Fatalf("DumpFrozen error: %v", err)
+	}
+	if _, err := srv.Reply(context.Background(), &protos.ReplySnapshotRequest{
+		SnapshotStatus:     "failed",
+		LatestRequest:      num,
+		SnapshotGeneration: gen,
+	}); err != nil {
+		t.Fatalf("Reply error: %v", err)
+	}
+
+	if !isReprocessable(num) {
+		t.Fatalf("request %d must stay reprocessable when background publish fails", num)
+	}
+	if IsPublishingSnapshot.Load() {
+		t.Fatal("IsPublishingSnapshot must be cleared after Reply(failed)")
+	}
+}
+
+func TestTwoPhaseDumpFrozenFailedReleasesBothLocks(t *testing.T) {
+	var hookCalls int
+	RegisterSnapshotCompletedHook(func() { hookCalls++ })
+	t.Cleanup(func() {
+		RegisterSnapshotCompletedHook(func() {})
+		ReleaseSnapshotCycle()
+		activeSnapshotGen.Store(0)
+	})
+
+	num := config.SaveRequestToBuffer(config.RequestData{Method: "POST", Path: "/freeze-fail"})
+	config.UpdateRequestToProcessed(num)
+
+	gen := uint64(44)
+	BeginSnapshot(gen)
+	IsDoingSnapshot.Store(true)
+	config.SnapshotLock.Lock()
+	config.IsSnapshotBeingTaken = true
+	config.SnapshotLock.Unlock()
+
+	srv := &server{}
+	if _, err := srv.DumpFrozen(context.Background(), &protos.DumpFrozenRequest{
+		Status:             "failed",
+		LatestRequest:      num,
+		SnapshotGeneration: gen,
+	}); err != nil {
+		t.Fatalf("DumpFrozen error: %v", err)
+	}
+
+	if IsDoingSnapshot.Load() || IsPublishingSnapshot.Load() {
+		t.Fatal("DumpFrozen(failed) must release both traffic gate and publish lock")
+	}
+	if !isReprocessable(num) {
+		t.Fatalf("request %d must stay reprocessable when dump fails", num)
+	}
+	if hookCalls != 0 {
+		t.Fatalf("canary hook must not run on failed dump, got %d calls", hookCalls)
+	}
+}
+
+func TestStaleGenerationCallbacksIgnored(t *testing.T) {
+	t.Cleanup(func() {
+		ReleaseSnapshotCycle()
+		activeSnapshotGen.Store(0)
+	})
+
+	num := config.SaveRequestToBuffer(config.RequestData{Method: "POST", Path: "/stale"})
+	config.UpdateRequestToProcessed(num)
+
+	BeginSnapshot(100)
+	IsDoingSnapshot.Store(true)
+	beforeStale := Metrics.StaleSnapshotCallbacks.Load()
+
+	srv := &server{}
+	_, _ = srv.DumpFrozen(context.Background(), &protos.DumpFrozenRequest{
+		Status:             "frozen",
+		LatestRequest:      num,
+		SnapshotGeneration: 99,
+	})
+	_, _ = srv.Reply(context.Background(), &protos.ReplySnapshotRequest{
+		SnapshotStatus:     "completed",
+		LatestRequest:      num,
+		SnapshotGeneration: 99,
+		ImageDigest:        "sha256:stale",
+	})
+
+	if !IsDoingSnapshot.Load() {
+		t.Fatal("stale DumpFrozen must not release active snapshot traffic gate")
+	}
+	if !IsPublishingSnapshot.Load() {
+		t.Fatal("stale Reply must not release active snapshot publish lock")
+	}
+	if !isReprocessable(num) {
+		t.Fatalf("stale Reply must not mark request %d as Snapshoted", num)
+	}
+	if Metrics.StaleSnapshotCallbacks.Load() != beforeStale+2 {
+		t.Fatalf("expected 2 stale callbacks counted, got %d", Metrics.StaleSnapshotCallbacks.Load()-beforeStale)
+	}
+}
