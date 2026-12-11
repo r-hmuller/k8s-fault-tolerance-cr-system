@@ -37,13 +37,16 @@ func (s *server) Create(_ context.Context, in *pb.CreateSnapshotRequest) (*pb.Ac
 		Str("service_name", in.ServiceName).
 		Str("registry_name", in.RegistryName).
 		Uint64("latest_request", in.LatestRequest).
+		Uint64("snapshot_generation", in.SnapshotGeneration).
 		Msg("Snapshot request accepted, queuing for processing")
 
 	snapshotRequestChannel <- entity.SnapshotRequest{
-		Namespace:     in.Namespace,
-		ServiceName:   in.ServiceName,
-		RegistryName:  in.RegistryName,
-		LatestRequest: in.LatestRequest}
+		Namespace:          in.Namespace,
+		ServiceName:        in.ServiceName,
+		RegistryName:       in.RegistryName,
+		LatestRequest:      in.LatestRequest,
+		SnapshotGeneration: in.SnapshotGeneration,
+	}
 	return &pb.AckResponse{Response: true, Error: ""}, nil
 }
 

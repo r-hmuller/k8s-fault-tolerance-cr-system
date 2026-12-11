@@ -19,8 +19,9 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	SnapshotRPCService_Create_FullMethodName = "/protos.SnapshotRPCService/Create"
-	SnapshotRPCService_Reply_FullMethodName  = "/protos.SnapshotRPCService/Reply"
+	SnapshotRPCService_Create_FullMethodName     = "/protos.SnapshotRPCService/Create"
+	SnapshotRPCService_DumpFrozen_FullMethodName = "/protos.SnapshotRPCService/DumpFrozen"
+	SnapshotRPCService_Reply_FullMethodName      = "/protos.SnapshotRPCService/Reply"
 )
 
 // SnapshotRPCServiceClient is the client API for SnapshotRPCService service.
@@ -28,6 +29,7 @@ const (
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type SnapshotRPCServiceClient interface {
 	Create(ctx context.Context, in *CreateSnapshotRequest, opts ...grpc.CallOption) (*AckResponse, error)
+	DumpFrozen(ctx context.Context, in *DumpFrozenRequest, opts ...grpc.CallOption) (*AckResponse, error)
 	Reply(ctx context.Context, in *ReplySnapshotRequest, opts ...grpc.CallOption) (*AckResponse, error)
 }
 
@@ -49,6 +51,16 @@ func (c *snapshotRPCServiceClient) Create(ctx context.Context, in *CreateSnapsho
 	return out, nil
 }
 
+func (c *snapshotRPCServiceClient) DumpFrozen(ctx context.Context, in *DumpFrozenRequest, opts ...grpc.CallOption) (*AckResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(AckResponse)
+	err := c.cc.Invoke(ctx, SnapshotRPCService_DumpFrozen_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *snapshotRPCServiceClient) Reply(ctx context.Context, in *ReplySnapshotRequest, opts ...grpc.CallOption) (*AckResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(AckResponse)
@@ -64,6 +76,7 @@ func (c *snapshotRPCServiceClient) Reply(ctx context.Context, in *ReplySnapshotR
 // for forward compatibility.
 type SnapshotRPCServiceServer interface {
 	Create(context.Context, *CreateSnapshotRequest) (*AckResponse, error)
+	DumpFrozen(context.Context, *DumpFrozenRequest) (*AckResponse, error)
 	Reply(context.Context, *ReplySnapshotRequest) (*AckResponse, error)
 	mustEmbedUnimplementedSnapshotRPCServiceServer()
 }
@@ -77,6 +90,9 @@ type UnimplementedSnapshotRPCServiceServer struct{}
 
 func (UnimplementedSnapshotRPCServiceServer) Create(context.Context, *CreateSnapshotRequest) (*AckResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Create not implemented")
+}
+func (UnimplementedSnapshotRPCServiceServer) DumpFrozen(context.Context, *DumpFrozenRequest) (*AckResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method DumpFrozen not implemented")
 }
 func (UnimplementedSnapshotRPCServiceServer) Reply(context.Context, *ReplySnapshotRequest) (*AckResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Reply not implemented")
@@ -120,6 +136,24 @@ func _SnapshotRPCService_Create_Handler(srv interface{}, ctx context.Context, de
 	return interceptor(ctx, in, info, handler)
 }
 
+func _SnapshotRPCService_DumpFrozen_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DumpFrozenRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SnapshotRPCServiceServer).DumpFrozen(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SnapshotRPCService_DumpFrozen_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SnapshotRPCServiceServer).DumpFrozen(ctx, req.(*DumpFrozenRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _SnapshotRPCService_Reply_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(ReplySnapshotRequest)
 	if err := dec(in); err != nil {
@@ -148,6 +182,10 @@ var SnapshotRPCService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Create",
 			Handler:    _SnapshotRPCService_Create_Handler,
+		},
+		{
+			MethodName: "DumpFrozen",
+			Handler:    _SnapshotRPCService_DumpFrozen_Handler,
 		},
 		{
 			MethodName: "Reply",

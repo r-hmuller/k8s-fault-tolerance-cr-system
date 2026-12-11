@@ -16,9 +16,73 @@ import (
 
 var IsRunningPendingRequestQueue atomic.Bool
 var IsDoingSnapshot atomic.Bool
+var IsPublishingSnapshot atomic.Bool
 var IsRestoringSnapshot atomic.Bool
 var IsContainerUnavailable atomic.Bool
 var InFlightRequests sync.WaitGroup
+
+var activeSnapshotGen atomic.Uint64
+var canaryHookRanForCurrent atomic.Bool
+var latestSnapshotDigest atomic.Value // stores string
+
+// BeginSnapshot marks the start of a new 2-phase snapshot cycle (freeze + publish)
+// identified by generation gen.
+func BeginSnapshot(gen uint64) {
+	activeSnapshotGen.Store(gen)
+	canaryHookRanForCurrent.Store(false)
+	IsPublishingSnapshot.Store(true)
+}
+
+// GetActiveSnapshotGeneration returns the generation of the snapshot currently in progress.
+func GetActiveSnapshotGeneration() uint64 {
+	return activeSnapshotGen.Load()
+}
+
+// GetLatestSnapshotDigest returns the immutable image digest confirmed by the last
+// published checkpoint, or an empty string if none has been reported yet.
+func GetLatestSnapshotDigest() string {
+	v := latestSnapshotDigest.Load()
+	if v == nil {
+		return ""
+	}
+	return v.(string)
+}
+
+// ReleaseFreezeGate unblocks client traffic after the CRIU dump finishes (or times out),
+// without advancing the durability watermark or releasing the background publish lock.
+func ReleaseFreezeGate() {
+	if IsDoingSnapshot.Swap(false) {
+		LastTrafficRelease.Store(time.Now().UnixNano())
+	}
+}
+
+// ReleaseSnapshotCycle clears both the traffic gate (if still held) and the background
+// publish lock so the next snapshot cycle can be scheduled.
+func ReleaseSnapshotCycle() {
+	ReleaseFreezeGate()
+	IsPublishingSnapshot.Store(false)
+	canaryHookRanForCurrent.Store(false)
+	config.SnapshotLock.Lock()
+	config.IsSnapshotBeingTaken = false
+	config.SnapshotLock.Unlock()
+}
+
+func isStaleGeneration(gen uint64) bool {
+	if gen == 0 {
+		return false
+	}
+	active := activeSnapshotGen.Load()
+	return active != 0 && gen != active
+}
+
+func runCanaryHookOnce() {
+	if canaryHookRanForCurrent.Swap(true) {
+		return
+	}
+	if hook := snapshotCompletedHook.Load(); hook != nil {
+		(*hook)()
+	}
+}
 
 // LastTrafficRelease marca (unix nano) o último desbloqueio de tráfego pós-
 // snapshot — o início de uma janela de flush de backlog. O heartbeat usa como
@@ -116,26 +180,77 @@ func ReplayBufferedRequests() int {
 	return len(reprocessableRequests)
 }
 
+func (s *server) DumpFrozen(_ context.Context, req *protos.DumpFrozenRequest) (*protos.AckResponse, error) {
+	log.Info().
+		Str("status", req.Status).
+		Str("service", req.ServiceName).
+		Uint64("latestRequest", req.LatestRequest).
+		Uint64("generation", req.SnapshotGeneration).
+		Int64("freezeDurationMs", req.FreezeDurationMs).
+		Msg("Snapshot DumpFrozen received from daemon")
+
+	if isStaleGeneration(req.SnapshotGeneration) {
+		Metrics.StaleSnapshotCallbacks.Add(1)
+		log.Warn().
+			Uint64("received_generation", req.SnapshotGeneration).
+			Uint64("active_generation", activeSnapshotGen.Load()).
+			Msg("Ignoring stale DumpFrozen callback")
+		return &protos.AckResponse{Response: true, Error: ""}, nil
+	}
+
+	if req.Status == "frozen" {
+		// Avança o canário com o gate ainda fechado: o .tar em disco capturou
+		// o estado antes do avanço, então um restore futuro deste checkpoint
+		// será detectado como regressão. O watermark de durabilidade NÃO avança
+		// aqui — só quando o artefato for publicado no registry (Reply).
+		runCanaryHookOnce()
+		Metrics.SnapshotsFrozen.Add(1)
+		Metrics.LastFreezeDurationMs.Store(req.FreezeDurationMs)
+		ReleaseFreezeGate()
+		log.Info().
+			Uint64("generation", req.SnapshotGeneration).
+			Int64("freezeDurationMs", req.FreezeDurationMs).
+			Msg("Dump frozen: traffic unblocked while artifact uploads in background")
+	} else {
+		Metrics.SnapshotsFailed.Add(1)
+		ReleaseSnapshotCycle()
+		log.Warn().
+			Str("status", req.Status).
+			Uint64("generation", req.SnapshotGeneration).
+			Msg("Dump freeze failed: buffered requests stay reprocessable")
+	}
+
+	return &protos.AckResponse{Response: true, Error: ""}, nil
+}
+
 func (s *server) Reply(_ context.Context, replySnapshot *protos.ReplySnapshotRequest) (*protos.AckResponse, error) {
 	log.Info().
 		Str("status", replySnapshot.SnapshotStatus).
 		Str("service", replySnapshot.ServiceName).
 		Uint64("latestRequest", replySnapshot.LatestRequest).
+		Uint64("generation", replySnapshot.SnapshotGeneration).
+		Str("imageDigest", replySnapshot.ImageDigest).
 		Msg("Snapshot Reply received from daemon")
 
-	// Só um snapshot concluído contém as requisições. Num "failed", marcá-las
-	// como Snapshoted faria o ClearRequestsMap descartá-las, e um restore
-	// posterior (de um checkpoint mais antigo) as perderia sem replay.
-	if replySnapshot.SnapshotStatus == "completed" {
-		// Avança o canário ANTES de liberar o tráfego e de marcar o buffer.
-		// O checkpoint acabou de capturar o canário em c; se o pod cair antes
-		// do próximo tick (5s) e restaurar desse checkpoint, o backend volta a
-		// c == lastCanary e a regressão passa despercebida: sem replay, as
-		// escritas feitas entre o snapshot e a queda se perdem em silêncio.
-		// Com o canário em c+1 já gravado, qualquer restore deste checkpoint
-		// lê c < c+1 e dispara o replay.
-		if hook := snapshotCompletedHook.Load(); hook != nil {
-			(*hook)()
+	if isStaleGeneration(replySnapshot.SnapshotGeneration) {
+		Metrics.StaleSnapshotCallbacks.Add(1)
+		log.Warn().
+			Uint64("received_generation", replySnapshot.SnapshotGeneration).
+			Uint64("active_generation", activeSnapshotGen.Load()).
+			Msg("Ignoring stale Reply callback")
+		return &protos.AckResponse{Response: true, Error: ""}, nil
+	}
+
+	// Só um snapshot publicado contém as requisições de forma durável. Num
+	// "failed", marcá-las como Snapshoted faria o ClearRequestsMap descartá-las,
+	// e um restore posterior (de um checkpoint mais antigo) as perderia sem replay.
+	if replySnapshot.SnapshotStatus == "completed" || replySnapshot.SnapshotStatus == "published" {
+		// No fluxo em 2 fases o hook já rodou em DumpFrozen; para compatibilidade
+		// com chamadas legadas de 1 fase (sem DumpFrozen prévio), roda aqui antes
+		// de liberar o tráfego.
+		runCanaryHookOnce()
+		if replySnapshot.ImageDigest != "" {
+			latestSnapshotDigest.Store(replySnapshot.ImageDigest)
 		}
 		config.UpdateRequestsToSnapshoted(replySnapshot.LatestRequest)
 		Metrics.SnapshotsCompleted.Add(1)
@@ -146,13 +261,9 @@ func (s *server) Reply(_ context.Context, replySnapshot *protos.ReplySnapshotReq
 			Msg("Snapshot not completed: buffered requests stay reprocessable")
 	}
 
-	IsDoingSnapshot.Store(false)
-	config.SnapshotLock.Lock()
-	config.IsSnapshotBeingTaken = false
-	config.SnapshotLock.Unlock()
-	LastTrafficRelease.Store(time.Now().UnixNano())
+	ReleaseSnapshotCycle()
 
-	log.Info().Msg("Snapshot complete, requests unblocked")
+	log.Info().Msg("Snapshot cycle finalized")
 
 	return &protos.AckResponse{Response: true, Error: ""}, nil
 }

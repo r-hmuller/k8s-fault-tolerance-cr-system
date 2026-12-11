@@ -16,6 +16,49 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
+type snapshotOps struct {
+	getPod            func(ctx context.Context, req entity.SnapshotRequest) (k8s.KubeletSnapshot, error)
+	createDump        func(ctx context.Context, data k8s.KubeletSnapshot) (string, error)
+	publishOCI        func(ctx context.Context, snapshotPath string, data k8s.KubeletSnapshot) (string, error)
+	removeFile        func(path string)
+	shouldSendReply   func() bool
+	sendDumpFrozen    func(ctx context.Context, req entity.SnapshotRequest, status string, freezeDurationMs int64)
+	sendCompleteReply func(ctx context.Context, req entity.SnapshotRequest, status string, imageDigest string)
+}
+
+var defaultOps = snapshotOps{
+	getPod:            k8s.GetPodByName,
+	createDump:        k8s.GenerateKubeletSnapshot,
+	publishOCI:        k8s.GenerateOCIImageFromSnapshotFile,
+	removeFile:        removeCheckpointFile,
+	shouldSendReply:   config.SendReplyMessage,
+	sendDumpFrozen:    sendDumpFrozenMessage,
+	sendCompleteReply: sendCompleteMessage,
+}
+
+var (
+	inFlightMu   sync.Mutex
+	inFlightPods = make(map[string]struct{})
+)
+
+func acquirePodSlot(namespace, service string) bool {
+	key := namespace + "/" + service
+	inFlightMu.Lock()
+	defer inFlightMu.Unlock()
+	if _, exists := inFlightPods[key]; exists {
+		return false
+	}
+	inFlightPods[key] = struct{}{}
+	return true
+}
+
+func releasePodSlot(namespace, service string) {
+	key := namespace + "/" + service
+	inFlightMu.Lock()
+	delete(inFlightPods, key)
+	inFlightMu.Unlock()
+}
+
 func GenerateSnapshot(ctx context.Context, wg *sync.WaitGroup, snapshotRequest <-chan entity.SnapshotRequest) {
 	for i := range snapshotRequest {
 		wg.Add(1)
@@ -26,23 +69,40 @@ func GenerateSnapshot(ctx context.Context, wg *sync.WaitGroup, snapshotRequest <
 
 func executeSnapshot(ctx context.Context, wg *sync.WaitGroup, snapshotRequest entity.SnapshotRequest) {
 	defer wg.Done()
+	executeSnapshotWithOps(ctx, snapshotRequest, defaultOps)
+}
+
+func executeSnapshotWithOps(ctx context.Context, snapshotRequest entity.SnapshotRequest, ops snapshotOps) {
+	if !acquirePodSlot(snapshotRequest.Namespace, snapshotRequest.ServiceName) {
+		log.Warn().
+			Str("namespace", snapshotRequest.Namespace).
+			Str("service", snapshotRequest.ServiceName).
+			Uint64("generation", snapshotRequest.SnapshotGeneration).
+			Msg("Snapshot already in progress for target service, rejecting concurrent request")
+		if ops.shouldSendReply() {
+			ops.sendDumpFrozen(ctx, snapshotRequest, "failed", 0)
+		}
+		return
+	}
+	defer releasePodSlot(snapshotRequest.Namespace, snapshotRequest.ServiceName)
 
 	log.Info().
 		Str("namespace", snapshotRequest.Namespace).
 		Str("service", snapshotRequest.ServiceName).
 		Str("registry", snapshotRequest.RegistryName).
+		Uint64("generation", snapshotRequest.SnapshotGeneration).
 		Msg("Processing snapshot request")
 
 	startTime := time.Now()
 
-	kubeletSnapshot, err := k8s.GetPodByName(ctx, snapshotRequest)
+	kubeletSnapshot, err := ops.getPod(ctx, snapshotRequest)
 	if err != nil {
 		log.Error().Err(err).
 			Str("namespace", snapshotRequest.Namespace).
 			Str("service", snapshotRequest.ServiceName).
 			Msg("Failed to find pod")
-		if config.SendReplyMessage() {
-			sendCompleteMessage(ctx, snapshotRequest, "failed")
+		if ops.shouldSendReply() {
+			ops.sendDumpFrozen(ctx, snapshotRequest, "failed", 0)
 		}
 		return
 	}
@@ -53,19 +113,29 @@ func executeSnapshot(ctx context.Context, wg *sync.WaitGroup, snapshotRequest en
 		Str("container", kubeletSnapshot.ContainerName).
 		Msg("Pod found for snapshot")
 
-	snapshotFilePath, err := k8s.GenerateKubeletSnapshot(ctx, kubeletSnapshot)
+	freezeStart := time.Now()
+	snapshotFilePath, err := ops.createDump(ctx, kubeletSnapshot)
+	freezeDurationMs := time.Since(freezeStart).Milliseconds()
 	if err != nil {
 		log.Error().Err(err).
 			Str("namespace", kubeletSnapshot.Namespace).
 			Str("pod", kubeletSnapshot.PodName).
+			Int64("freeze_duration_ms", freezeDurationMs).
 			Msg("Failed to generate kubelet snapshot")
-		if config.SendReplyMessage() {
-			sendCompleteMessage(ctx, snapshotRequest, "failed")
+		if ops.shouldSendReply() {
+			ops.sendDumpFrozen(ctx, snapshotRequest, "failed", freezeDurationMs)
 		}
 		return
 	}
 
-	err = k8s.GenerateOCIImageFromSnapshotFile(ctx, snapshotFilePath, kubeletSnapshot)
+	// Fase 1 concluída: o CRIU já gravou o .tar em disco e descongelou o
+	// contêiner. Libera o tráfego imediatamente no interceptor enquanto o
+	// empacotamento OCI e o push acontecem em segundo plano.
+	if ops.shouldSendReply() {
+		ops.sendDumpFrozen(ctx, snapshotRequest, "frozen", freezeDurationMs)
+	}
+
+	digest, err := ops.publishOCI(ctx, snapshotFilePath, kubeletSnapshot)
 	if err != nil {
 		log.Error().Err(err).
 			Str("namespace", kubeletSnapshot.Namespace).
@@ -76,23 +146,28 @@ func executeSnapshot(ctx context.Context, wg *sync.WaitGroup, snapshotRequest en
 		// remoção, builds/pushes falhando em série (ex.: registry cheio)
 		// acumulam tars de centenas de MB em /var/lib/kubelet/checkpoints até
 		// derrubar o worker em DiskPressure (medido: 35 tars = 20GB).
-		removeCheckpointFile(snapshotFilePath)
-		if config.SendReplyMessage() {
-			sendCompleteMessage(ctx, snapshotRequest, "failed")
+		ops.removeFile(snapshotFilePath)
+		if ops.shouldSendReply() {
+			ops.sendCompleteReply(ctx, snapshotRequest, "failed", "")
 		}
 		return
 	}
 
-	removeCheckpointFile(snapshotFilePath)
+	ops.removeFile(snapshotFilePath)
 
 	log.Info().
 		Str("namespace", snapshotRequest.Namespace).
 		Str("service", snapshotRequest.ServiceName).
+		Uint64("generation", snapshotRequest.SnapshotGeneration).
+		Int64("freeze_duration_ms", freezeDurationMs).
+		Str("image_digest", digest).
 		Str("duration", time.Since(startTime).String()).
 		Msg("Snapshot request completed successfully")
 
-	if config.SendReplyMessage() {
-		sendCompleteMessage(ctx, snapshotRequest, "completed")
+	// Fase 2 concluída: artefato durável no registry; o interceptor pode
+	// avançar o watermark e registrar o digest imutável.
+	if ops.shouldSendReply() {
+		ops.sendCompleteReply(ctx, snapshotRequest, "completed", digest)
 	}
 }
 
@@ -108,12 +183,77 @@ func removeCheckpointFile(path string) {
 	}
 }
 
-func sendCompleteMessage(ctx context.Context, snapshot entity.SnapshotRequest, status string) {
+func sendDumpFrozenMessage(ctx context.Context, snapshot entity.SnapshotRequest, status string, freezeDurationMs int64) {
 	maxRetries := 5
 	baseRetryDelay := time.Second
 
 	for attempt := 1; attempt <= maxRetries; attempt++ {
-		err := trySendCompleteMessage(ctx, snapshot, status)
+		err := trySendDumpFrozenMessage(ctx, snapshot, status, freezeDurationMs)
+		if err == nil {
+			return
+		}
+
+		log.Warn().Err(err).
+			Int("attempt", attempt).
+			Int("maxRetries", maxRetries).
+			Str("service", snapshot.ServiceName).
+			Msg("Failed to send DumpFrozen notification, retrying...")
+
+		if attempt < maxRetries {
+			retryDelay := baseRetryDelay * time.Duration(1<<(attempt-1))
+			time.Sleep(retryDelay)
+		}
+	}
+
+	log.Error().
+		Str("service", snapshot.ServiceName).
+		Str("status", status).
+		Msg("Failed to send DumpFrozen notification after all retries")
+}
+
+func trySendDumpFrozenMessage(ctx context.Context, snapshot entity.SnapshotRequest, status string, freezeDurationMs int64) error {
+	replyTarget := os.Getenv("CR_DAEMON_REPLY_TARGET")
+
+	connCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	conn, err := grpc.NewClient(replyTarget, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	client := pb.NewSnapshotRPCServiceClient(conn)
+	reply, err := client.DumpFrozen(connCtx, &pb.DumpFrozenRequest{
+		Namespace:          snapshot.Namespace,
+		ServiceName:        snapshot.ServiceName,
+		RegistryName:       snapshot.RegistryName,
+		Status:             status,
+		LatestRequest:      snapshot.LatestRequest,
+		SnapshotGeneration: snapshot.SnapshotGeneration,
+		FreezeDurationMs:   freezeDurationMs,
+	})
+	if err != nil {
+		return err
+	}
+
+	log.Info().
+		Str("service", snapshot.ServiceName).
+		Str("status", status).
+		Uint64("generation", snapshot.SnapshotGeneration).
+		Int64("freeze_duration_ms", freezeDurationMs).
+		Bool("ack", reply.Response).
+		Msg("DumpFrozen notification sent")
+
+	return nil
+}
+
+func sendCompleteMessage(ctx context.Context, snapshot entity.SnapshotRequest, status string, imageDigest string) {
+	maxRetries := 5
+	baseRetryDelay := time.Second
+
+	for attempt := 1; attempt <= maxRetries; attempt++ {
+		err := trySendCompleteMessage(ctx, snapshot, status, imageDigest)
 		if err == nil {
 			return
 		}
@@ -137,7 +277,7 @@ func sendCompleteMessage(ctx context.Context, snapshot entity.SnapshotRequest, s
 		Msg("Failed to send snapshot reply after all retries - interceptor may be stuck")
 }
 
-func trySendCompleteMessage(ctx context.Context, snapshot entity.SnapshotRequest, status string) error {
+func trySendCompleteMessage(ctx context.Context, snapshot entity.SnapshotRequest, status string, imageDigest string) error {
 	replyTarget := os.Getenv("CR_DAEMON_REPLY_TARGET")
 
 	// Create connection with timeout
@@ -156,17 +296,18 @@ func trySendCompleteMessage(ctx context.Context, snapshot entity.SnapshotRequest
 
 	client := pb.NewSnapshotRPCServiceClient(conn)
 	reply, err := client.Reply(connCtx, &pb.ReplySnapshotRequest{
-		Namespace:      snapshot.Namespace,
-		ServiceName:    snapshot.ServiceName,
-		RegistryName:   snapshot.RegistryName,
-		SnapshotStatus: status,
-		LatestRequest:  snapshot.LatestRequest,
+		Namespace:          snapshot.Namespace,
+		ServiceName:        snapshot.ServiceName,
+		RegistryName:       snapshot.RegistryName,
+		SnapshotStatus:     status,
+		LatestRequest:      snapshot.LatestRequest,
+		SnapshotGeneration: snapshot.SnapshotGeneration,
+		ImageDigest:        imageDigest,
 	})
 	if err != nil {
 		log.Error().Err(err).
 			Str("target", replyTarget).
 			Str("service", snapshot.ServiceName).
-			Str("status", status).
 			Msg("Failed to send snapshot reply")
 		return err
 	}
@@ -174,6 +315,8 @@ func trySendCompleteMessage(ctx context.Context, snapshot entity.SnapshotRequest
 	log.Info().
 		Str("service", snapshot.ServiceName).
 		Str("status", status).
+		Uint64("generation", snapshot.SnapshotGeneration).
+		Str("image_digest", imageDigest).
 		Bool("ack", reply.Response).
 		Msg("Snapshot reply sent")
 

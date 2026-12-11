@@ -29,8 +29,15 @@ type SnapshotResponse struct {
 	Items []string `json:"items"`
 }
 
+var (
+	listNamespacePods = getPods
+	tagBaseImage      = func(imageID, targetTag string) ([]byte, error) {
+		return exec.Command("buildah", "tag", imageID, targetTag).CombinedOutput()
+	}
+)
+
 func GetPodByName(ctx context.Context, snapshotRequest entity.SnapshotRequest) (KubeletSnapshot, error) {
-	pods, err := getPods(ctx, snapshotRequest.Namespace)
+	pods, err := listNamespacePods(ctx, snapshotRequest.Namespace)
 	if err != nil {
 		return KubeletSnapshot{}, err
 	}
@@ -58,7 +65,7 @@ func GetPodByName(ctx context.Context, snapshotRequest entity.SnapshotRequest) (
 					// NotReady. buildah tag é só metadado (compartilha containers/storage
 					// com o cri-o), não mexe em layer.
 					if containerImageID != "" {
-						if out, terr := exec.Command("buildah", "tag", containerImageID, "localhost/kv-test-base:restore").CombinedOutput(); terr != nil {
+						if out, terr := tagBaseImage(containerImageID, "localhost/kv-test-base:restore"); terr != nil {
 							log.Warn().Err(terr).Str("id", containerImageID).Str("output", string(out)).Msg("Falha ao taguear imagem-base p/ restore (não-fatal)")
 						} else {
 							log.Info().Str("id", containerImageID).Msg("Imagem-base tagueada p/ restore: localhost/kv-test-base:restore")
@@ -317,7 +324,7 @@ func injectImageNameIntoCheckpoint(checkpointPath, imageName, imageID string) er
 	return nil
 }
 
-func GenerateOCIImageFromSnapshotFile(ctx context.Context, snapshot string, data KubeletSnapshot) error {
+func GenerateOCIImageFromSnapshotFile(ctx context.Context, snapshot string, data KubeletSnapshot) (string, error) {
 	log.Info().
 		Str("service", data.ServiceName).
 		Str("snapshot_file", snapshot).
@@ -327,14 +334,20 @@ func GenerateOCIImageFromSnapshotFile(ctx context.Context, snapshot string, data
 	output, err := cmd.Output()
 	if err != nil {
 		log.Error().Err(err).Str("service", data.ServiceName).Msg("Failed to run buildah from scratch")
-		return err
+		return "", err
 	}
 
 	newcontainer := strings.TrimSuffix(string(output), "\n")
+	defer func() {
+		rmCmd := exec.Command("buildah", "rm", newcontainer)
+		if _, rmErr := rmCmd.Output(); rmErr != nil {
+			log.Warn().Err(rmErr).Str("service", data.ServiceName).Msg("buildah rm falhou (não-fatal)")
+		}
+	}()
 
 	if err := injectImageNameIntoCheckpoint(snapshot, data.ContainerImage, data.ContainerImageID); err != nil {
 		log.Error().Err(err).Str("service", data.ServiceName).Msg("Failed to inject rootfsImageName into config.dump")
-		return err
+		return "", err
 	}
 	log.Info().Str("service", data.ServiceName).Str("container_image", data.ContainerImage).Msg("Injected rootfsImageName into config.dump")
 
@@ -342,7 +355,7 @@ func GenerateOCIImageFromSnapshotFile(ctx context.Context, snapshot string, data
 	_, err = cmd.Output()
 	if err != nil {
 		log.Error().Err(err).Str("service", data.ServiceName).Msg("Failed to run buildah add")
-		return err
+		return "", err
 	}
 
 	imageName := data.ServiceName
@@ -362,8 +375,17 @@ func GenerateOCIImageFromSnapshotFile(ctx context.Context, snapshot string, data
 	_, err = cmd.Output()
 	if err != nil {
 		log.Error().Err(err).Str("service", data.ServiceName).Msg("Failed to run buildah config")
-		return err
+		return "", err
 	}
+
+	digestFile, err := os.CreateTemp("", "checkpoint-digest-*")
+	if err != nil {
+		log.Error().Err(err).Str("service", data.ServiceName).Msg("Failed to create temp digest file")
+		return "", err
+	}
+	digestPath := digestFile.Name()
+	digestFile.Close()
+	defer os.Remove(digestPath)
 
 	// OTIMIZAÇÃO (snapshot mais rápido): commit direto pro registry em vez de
 	// commit-local + push separado. Elimina a materialização local da imagem
@@ -375,22 +397,24 @@ func GenerateOCIImageFromSnapshotFile(ctx context.Context, snapshot string, data
 		Str("registry_image", registryImage).
 		Msg("Committing image directly to registry")
 
-	cmd = exec.Command("buildah", "commit", "--disable-compression", "--tls-verify=false", "--format", "oci", newcontainer, "docker://"+registryImage)
+	cmd = exec.Command("buildah", "commit", "--disable-compression", "--tls-verify=false", "--format", "oci", "--digestfile", digestPath, newcontainer, "docker://"+registryImage)
 	if out, cerr := cmd.CombinedOutput(); cerr != nil {
 		log.Error().Err(cerr).Str("service", data.ServiceName).Str("registry_image", registryImage).Str("output", string(out)).Msg("Failed to commit image to registry")
-		return cerr
+		return "", cerr
 	}
 
-	// Limpeza do working container (não-fatal: a imagem já está salva no registry).
-	cmd = exec.Command("buildah", "rm", newcontainer)
-	if _, rmErr := cmd.Output(); rmErr != nil {
-		log.Warn().Err(rmErr).Str("service", data.ServiceName).Msg("buildah rm falhou (não-fatal)")
+	digest := ""
+	if rawDigest, rerr := os.ReadFile(digestPath); rerr == nil {
+		digest = strings.TrimSpace(string(rawDigest))
+	} else {
+		log.Warn().Err(rerr).Str("service", data.ServiceName).Msg("Failed to read committed image digest (non-fatal)")
 	}
 
 	log.Info().
 		Str("service", data.ServiceName).
 		Str("registry_image", registryImage).
+		Str("image_digest", digest).
 		Msg("Image pushed to registry successfully")
 
-	return nil
+	return digest, nil
 }

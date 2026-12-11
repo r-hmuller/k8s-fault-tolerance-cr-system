@@ -17,27 +17,32 @@ type StatsResponse struct {
 		Reprocessable     int    `json:"reprocessable"` // pending + processed: what a replay would re-send
 		Total             int64  `json:"total"`         // entries held in memory, including snapshotted ones awaiting the GC
 		Limit             int64  `json:"limit"`         // MAX_BUFFERED_REQUESTS (0 = unlimited)
-		LatestRequest     uint64 `json:"latest_request"`
-		SnapshotWatermark uint64 `json:"snapshot_watermark"`
-		SnapshotEpoch     uint64 `json:"snapshot_epoch"`
+		LatestRequest        uint64 `json:"latest_request"`
+		SnapshotWatermark    uint64 `json:"snapshot_watermark"`
+		SnapshotEpoch        uint64 `json:"snapshot_epoch"`
+		LatestSnapshotDigest string `json:"latest_snapshot_digest,omitempty"`
 	} `json:"buffer"`
 	QueueLength uint32 `json:"queue_length"`
 	State       struct {
 		DoingSnapshot        bool `json:"doing_snapshot"`
+		PublishingSnapshot   bool `json:"publishing_snapshot"`
 		RestoringSnapshot    bool `json:"restoring_snapshot"`
 		ContainerUnavailable bool `json:"container_unavailable"`
 		RunningPendingQueue  bool `json:"running_pending_queue"`
 		CanaryVerdictPending bool `json:"canary_verdict_pending"`
 	} `json:"state"`
 	Counters struct {
-		SnapshotsCompleted   uint64 `json:"snapshots_completed"`
-		SnapshotsFailed      uint64 `json:"snapshots_failed"`
-		StateRegressions     uint64 `json:"state_regressions"`
-		ReplayedRequests     uint64 `json:"replayed_requests"`
-		InFlightWaitTimeouts uint64 `json:"in_flight_wait_timeouts"`
-		CanaryAdvanceOK      uint64 `json:"canary_advance_ok"`
-		CanaryAdvanceFailed  uint64 `json:"canary_advance_failed"`
-		RejectedRequests     uint64 `json:"rejected_requests"`
+		SnapshotsFrozen        uint64 `json:"snapshots_frozen"`
+		SnapshotsCompleted     uint64 `json:"snapshots_completed"`
+		SnapshotsFailed        uint64 `json:"snapshots_failed"`
+		StaleSnapshotCallbacks uint64 `json:"stale_snapshot_callbacks"`
+		LastFreezeDurationMs   int64  `json:"last_freeze_duration_ms"`
+		StateRegressions       uint64 `json:"state_regressions"`
+		ReplayedRequests       uint64 `json:"replayed_requests"`
+		InFlightWaitTimeouts   uint64 `json:"in_flight_wait_timeouts"`
+		CanaryAdvanceOK        uint64 `json:"canary_advance_ok"`
+		CanaryAdvanceFailed    uint64 `json:"canary_advance_failed"`
+		RejectedRequests       uint64 `json:"rejected_requests"`
 	} `json:"counters"`
 }
 
@@ -53,18 +58,23 @@ func CollectStats() StatsResponse {
 	s.Buffer.LatestRequest = config.GetLatestRequestNumber()
 	s.Buffer.SnapshotWatermark = config.GetSnapshotWatermark()
 	s.Buffer.SnapshotEpoch = config.GetSnapshotEpoch()
+	s.Buffer.LatestSnapshotDigest = crController.GetLatestSnapshotDigest()
 
 	s.QueueLength = QueueLength.Load()
 
 	s.State.DoingSnapshot = crController.IsDoingSnapshot.Load()
+	s.State.PublishingSnapshot = crController.IsPublishingSnapshot.Load()
 	s.State.RestoringSnapshot = crController.IsRestoringSnapshot.Load()
 	s.State.ContainerUnavailable = crController.IsContainerUnavailable.Load()
 	s.State.RunningPendingQueue = crController.IsRunningPendingRequestQueue.Load()
 	s.State.CanaryVerdictPending = crController.CanaryVerdictPending.Load()
 
 	m := &crController.Metrics
+	s.Counters.SnapshotsFrozen = m.SnapshotsFrozen.Load()
 	s.Counters.SnapshotsCompleted = m.SnapshotsCompleted.Load()
 	s.Counters.SnapshotsFailed = m.SnapshotsFailed.Load()
+	s.Counters.StaleSnapshotCallbacks = m.StaleSnapshotCallbacks.Load()
+	s.Counters.LastFreezeDurationMs = m.LastFreezeDurationMs.Load()
 	s.Counters.StateRegressions = m.StateRegressions.Load()
 	s.Counters.ReplayedRequests = m.ReplayedRequests.Load()
 	s.Counters.InFlightWaitTimeouts = m.InFlightWaitTimeouts.Load()

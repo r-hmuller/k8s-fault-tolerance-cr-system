@@ -19,9 +19,13 @@ import (
 // estica a janela efetiva de recuperação; melhor esperar a fila zerar —
 // mas com teto, pra cadência e durabilidade não ficarem reféns da fila.
 var maxQueueWait = 2 * time.Minute
+var queuePollInterval = 2 * time.Second
 
 var snapshotStartTime time.Time
-var replyTimeout = 4 * time.Minute
+var freezeTimeout = 2 * time.Minute
+var replyTimeout = 5 * time.Minute
+
+var createSnapshotRPC = sendCreateSnapshotRPC
 
 // snapshotGeneration identifies which snapshot a safety-net goroutine was armed for.
 // Without it, the goroutine from snapshot N (sleeping replyTimeout, which can coincide
@@ -68,15 +72,16 @@ func GenerateSnapshots(ctx context.Context) {
 		}
 		config.IsSnapshotBeingTaken = true
 		snapshotStartTime = time.Now()
-		snapshotGeneration.Add(1)
+		gen := snapshotGeneration.Add(1)
+		crController.BeginSnapshot(gen)
 		config.SnapshotLock.Unlock()
 
 		if waited := waitRecoveryQueueDrain(); waited > 0 {
 			log.Info().Dur("waited", waited).Msg("Snapshot deferred until recovery queue drained")
 		}
 
-		log.Info().Msg("Starting snapshot")
-		generateSnapshot(ctx)
+		log.Info().Uint64("generation", gen).Msg("Starting snapshot")
+		generateSnapshot(ctx, gen)
 	}
 }
 
@@ -86,25 +91,20 @@ func GenerateSnapshots(ctx context.Context) {
 func waitRecoveryQueueDrain() time.Duration {
 	start := time.Now()
 	for interceptor.QueueLength.Load() > 0 && time.Since(start) < maxQueueWait {
-		time.Sleep(2 * time.Second)
+		time.Sleep(queuePollInterval)
 	}
 	return time.Since(start).Round(time.Second)
 }
 
 // releaseSnapshotLocks releases all snapshot-related locks in case of failure
 func releaseSnapshotLocks() {
-	crController.IsDoingSnapshot.Store(false)
-	config.SnapshotLock.Lock()
-	config.IsSnapshotBeingTaken = false
-	config.SnapshotLock.Unlock()
-	// Também é um desbloqueio de tráfego: marca o início da janela de flush.
-	crController.LastTrafficRelease.Store(time.Now().UnixNano())
+	crController.ReleaseSnapshotCycle()
 }
 
-func generateSnapshot(ctx context.Context) {
+func generateSnapshot(ctx context.Context, gen uint64) {
 	// Block new requests first
 	crController.IsDoingSnapshot.Store(true)
-	log.Info().Msg("Snapshot started: blocking new requests")
+	log.Info().Uint64("generation", gen).Msg("Snapshot started: blocking new requests")
 
 	// Wait for all in-flight HTTP requests to complete
 	waitDone := make(chan struct{})
@@ -122,34 +122,21 @@ func generateSnapshot(ctx context.Context) {
 	}
 
 	snapshotRequest := &protos.CreateSnapshotRequest{
-		ServiceName:   config.GetServiceName(),
-		RegistryName:  config.GetRegistryName(),
-		Namespace:     config.GetNamespace(),
-		LatestRequest: config.GetLatestRequestNumber(),
+		ServiceName:        config.GetServiceName(),
+		RegistryName:       config.GetRegistryName(),
+		Namespace:          config.GetNamespace(),
+		LatestRequest:      config.GetLatestRequestNumber(),
+		SnapshotGeneration: gen,
 	}
 
 	log.Info().
 		Str("service", snapshotRequest.ServiceName).
 		Str("namespace", snapshotRequest.Namespace).
 		Uint64("latestRequest", snapshotRequest.LatestRequest).
+		Uint64("generation", gen).
 		Msg("Sending snapshot request to daemon")
 
-	// Create connection with timeout
-	connCtx, connCancel := context.WithTimeout(ctx, 10*time.Second)
-	defer connCancel()
-
-	conn, err := grpc.NewClient(config.GetDaemonGrpcUrl(), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		log.Err(err).Str("url", config.GetDaemonGrpcUrl()).Msg("Failed to connect to daemon gRPC server")
-		releaseSnapshotLocks()
-		return
-	}
-	defer conn.Close()
-
-	c := protos.NewSnapshotRPCServiceClient(conn)
-
-	// Use timeout context for the Create call
-	response, err := c.Create(connCtx, snapshotRequest)
+	response, err := createSnapshotRPC(ctx, snapshotRequest)
 	if err != nil {
 		log.Err(err).Msg("Failed to send snapshot request")
 		releaseSnapshotLocks()
@@ -161,20 +148,46 @@ func generateSnapshot(ctx context.Context) {
 		return
 	}
 
-	log.Info().Msg("Snapshot request accepted by daemon, waiting for Reply")
+	log.Info().Uint64("generation", gen).Msg("Snapshot request accepted by daemon, waiting for DumpFrozen and Reply")
 
-	// Safety net: release locks if Reply() is not received in time.
-	// Without this, a daemon failure after Create() leaves the system blocked indefinitely.
-	// Generation-guarded: only releases the snapshot it was armed for, never a later one.
-	gen := snapshotGeneration.Load()
-	go func() {
-		time.Sleep(replyTimeout)
+	// Safety net (fase 1): libera o gate de tráfego se DumpFrozen não chegar a tempo.
+	ft := freezeTimeout
+	go func(d time.Duration) {
+		time.Sleep(d)
 		if crController.IsDoingSnapshot.Load() && snapshotGeneration.Load() == gen {
 			log.Warn().
-				Dur("timeout", replyTimeout).
+				Dur("timeout", d).
 				Uint64("generation", gen).
-				Msg("Reply() not received in time, forcing lock release")
+				Msg("DumpFrozen() not received in time, releasing traffic gate")
+			crController.ReleaseFreezeGate()
+		}
+	}(ft)
+
+	// Safety net (fase 2): libera o ciclo inteiro se Reply() não chegar a tempo,
+	// sem avançar o watermark de durabilidade.
+	rt := replyTimeout
+	go func(d time.Duration) {
+		time.Sleep(d)
+		if crController.IsPublishingSnapshot.Load() && snapshotGeneration.Load() == gen {
+			log.Warn().
+				Dur("timeout", d).
+				Uint64("generation", gen).
+				Msg("Reply() not received in time, forcing snapshot cycle release")
 			releaseSnapshotLocks()
 		}
-	}()
+	}(rt)
+}
+
+func sendCreateSnapshotRPC(ctx context.Context, snapshotRequest *protos.CreateSnapshotRequest) (*protos.AckResponse, error) {
+	connCtx, connCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer connCancel()
+
+	conn, err := grpc.NewClient(config.GetDaemonGrpcUrl(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+
+	c := protos.NewSnapshotRPCServiceClient(conn)
+	return c.Create(connCtx, snapshotRequest)
 }
