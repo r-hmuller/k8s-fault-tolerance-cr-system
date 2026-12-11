@@ -15,6 +15,8 @@ func TestTwoPhaseOrderDumpFrozenBeforePublish(t *testing.T) {
 	var events []string
 	var gotDigest string
 	var gotGen uint64
+	var gotArtifactSize int64
+	var gotPublishMs int64
 
 	ops := snapshotOps{
 		getPod: func(_ context.Context, req entity.SnapshotRequest) (k8s.KubeletSnapshot, error) {
@@ -24,6 +26,9 @@ func TestTwoPhaseOrderDumpFrozenBeforePublish(t *testing.T) {
 		createDump: func(_ context.Context, _ k8s.KubeletSnapshot) (string, error) {
 			events = append(events, "createDump")
 			return "/tmp/fake-checkpoint.tar", nil
+		},
+		statFileSize: func(_ string) int64 {
+			return 64 * 1024 * 1024
 		},
 		sendDumpFrozen: func(_ context.Context, req entity.SnapshotRequest, status string, _ int64) {
 			events = append(events, "dumpFrozen:"+status)
@@ -37,9 +42,11 @@ func TestTwoPhaseOrderDumpFrozenBeforePublish(t *testing.T) {
 			events = append(events, "removeFile")
 		},
 		shouldSendReply: func() bool { return true },
-		sendCompleteReply: func(_ context.Context, _ entity.SnapshotRequest, status string, digest string) {
+		sendCompleteReply: func(_ context.Context, _ entity.SnapshotRequest, status string, digest string, artifactSizeBytes int64, publishDurationMs int64) {
 			events = append(events, "reply:"+status)
 			gotDigest = digest
+			gotArtifactSize = artifactSizeBytes
+			gotPublishMs = publishDurationMs
 		},
 	}
 
@@ -60,6 +67,12 @@ func TestTwoPhaseOrderDumpFrozenBeforePublish(t *testing.T) {
 	}
 	if gotGen != 7 {
 		t.Fatalf("generation=%d, want 7", gotGen)
+	}
+	if gotArtifactSize != 64*1024*1024 {
+		t.Fatalf("artifactSizeBytes=%d, want %d", gotArtifactSize, 64*1024*1024)
+	}
+	if gotPublishMs < 0 {
+		t.Fatalf("publishDurationMs=%d, want >= 0", gotPublishMs)
 	}
 }
 
@@ -82,7 +95,7 @@ func TestDumpFailureSkipsPublishAndReply(t *testing.T) {
 		},
 		removeFile:      func(_ string) { events = append(events, "removeFile") },
 		shouldSendReply: func() bool { return true },
-		sendCompleteReply: func(_ context.Context, _ entity.SnapshotRequest, status string, _ string) {
+		sendCompleteReply: func(_ context.Context, _ entity.SnapshotRequest, status string, _ string, _ int64, _ int64) {
 			events = append(events, "reply:"+status)
 		},
 	}
@@ -116,7 +129,7 @@ func TestPublishFailureAfterFreezeSendsFailedReplyAndCleansTar(t *testing.T) {
 		},
 		removeFile:      func(_ string) { events = append(events, "removeFile") },
 		shouldSendReply: func() bool { return true },
-		sendCompleteReply: func(_ context.Context, _ entity.SnapshotRequest, status string, _ string) {
+		sendCompleteReply: func(_ context.Context, _ entity.SnapshotRequest, status string, _ string, _ int64, _ int64) {
 			events = append(events, "reply:"+status)
 		},
 	}
@@ -149,7 +162,7 @@ func TestConcurrentSnapshotSameServiceRejected(t *testing.T) {
 		removeFile:        func(_ string) {},
 		shouldSendReply:   func() bool { return false },
 		sendDumpFrozen:    func(_ context.Context, _ entity.SnapshotRequest, _ string, _ int64) {},
-		sendCompleteReply: func(_ context.Context, _ entity.SnapshotRequest, _ string, _ string) {},
+		sendCompleteReply: func(_ context.Context, _ entity.SnapshotRequest, _ string, _ string, _ int64, _ int64) {},
 	}
 
 	secondOps := firstOps

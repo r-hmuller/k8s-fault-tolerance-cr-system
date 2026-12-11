@@ -19,16 +19,18 @@ import (
 type snapshotOps struct {
 	getPod            func(ctx context.Context, req entity.SnapshotRequest) (k8s.KubeletSnapshot, error)
 	createDump        func(ctx context.Context, data k8s.KubeletSnapshot) (string, error)
+	statFileSize      func(path string) int64
 	publishOCI        func(ctx context.Context, snapshotPath string, data k8s.KubeletSnapshot) (string, error)
 	removeFile        func(path string)
 	shouldSendReply   func() bool
 	sendDumpFrozen    func(ctx context.Context, req entity.SnapshotRequest, status string, freezeDurationMs int64)
-	sendCompleteReply func(ctx context.Context, req entity.SnapshotRequest, status string, imageDigest string)
+	sendCompleteReply func(ctx context.Context, req entity.SnapshotRequest, status string, imageDigest string, artifactSizeBytes int64, publishDurationMs int64)
 }
 
 var defaultOps = snapshotOps{
 	getPod:            k8s.GetPodByName,
 	createDump:        k8s.GenerateKubeletSnapshot,
+	statFileSize:      getCheckpointFileSize,
 	publishOCI:        k8s.GenerateOCIImageFromSnapshotFile,
 	removeFile:        removeCheckpointFile,
 	shouldSendReply:   config.SendReplyMessage,
@@ -135,12 +137,21 @@ func executeSnapshotWithOps(ctx context.Context, snapshotRequest entity.Snapshot
 		ops.sendDumpFrozen(ctx, snapshotRequest, "frozen", freezeDurationMs)
 	}
 
+	var artifactSizeBytes int64
+	if ops.statFileSize != nil {
+		artifactSizeBytes = ops.statFileSize(snapshotFilePath)
+	}
+
+	publishStart := time.Now()
 	digest, err := ops.publishOCI(ctx, snapshotFilePath, kubeletSnapshot)
+	publishDurationMs := time.Since(publishStart).Milliseconds()
 	if err != nil {
 		log.Error().Err(err).
 			Str("namespace", kubeletSnapshot.Namespace).
 			Str("pod", kubeletSnapshot.PodName).
 			Str("service", snapshotRequest.ServiceName).
+			Int64("artifact_size_bytes", artifactSizeBytes).
+			Int64("publish_duration_ms", publishDurationMs).
 			Msg("Failed to generate OCI image from snapshot file")
 		// O tar não tem mais uso (o próximo intervalo gera um novo): sem esta
 		// remoção, builds/pushes falhando em série (ex.: registry cheio)
@@ -148,7 +159,7 @@ func executeSnapshotWithOps(ctx context.Context, snapshotRequest entity.Snapshot
 		// derrubar o worker em DiskPressure (medido: 35 tars = 20GB).
 		ops.removeFile(snapshotFilePath)
 		if ops.shouldSendReply() {
-			ops.sendCompleteReply(ctx, snapshotRequest, "failed", "")
+			ops.sendCompleteReply(ctx, snapshotRequest, "failed", "", artifactSizeBytes, publishDurationMs)
 		}
 		return
 	}
@@ -160,6 +171,8 @@ func executeSnapshotWithOps(ctx context.Context, snapshotRequest entity.Snapshot
 		Str("service", snapshotRequest.ServiceName).
 		Uint64("generation", snapshotRequest.SnapshotGeneration).
 		Int64("freeze_duration_ms", freezeDurationMs).
+		Int64("publish_duration_ms", publishDurationMs).
+		Int64("artifact_size_bytes", artifactSizeBytes).
 		Str("image_digest", digest).
 		Str("duration", time.Since(startTime).String()).
 		Msg("Snapshot request completed successfully")
@@ -167,8 +180,16 @@ func executeSnapshotWithOps(ctx context.Context, snapshotRequest entity.Snapshot
 	// Fase 2 concluída: artefato durável no registry; o interceptor pode
 	// avançar o watermark e registrar o digest imutável.
 	if ops.shouldSendReply() {
-		ops.sendCompleteReply(ctx, snapshotRequest, "completed", digest)
+		ops.sendCompleteReply(ctx, snapshotRequest, "completed", digest, artifactSizeBytes, publishDurationMs)
 	}
+}
+
+func getCheckpointFileSize(path string) int64 {
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	return info.Size()
 }
 
 func removeCheckpointFile(path string) {
@@ -248,12 +269,12 @@ func trySendDumpFrozenMessage(ctx context.Context, snapshot entity.SnapshotReque
 	return nil
 }
 
-func sendCompleteMessage(ctx context.Context, snapshot entity.SnapshotRequest, status string, imageDigest string) {
+func sendCompleteMessage(ctx context.Context, snapshot entity.SnapshotRequest, status string, imageDigest string, artifactSizeBytes int64, publishDurationMs int64) {
 	maxRetries := 5
 	baseRetryDelay := time.Second
 
 	for attempt := 1; attempt <= maxRetries; attempt++ {
-		err := trySendCompleteMessage(ctx, snapshot, status, imageDigest)
+		err := trySendCompleteMessage(ctx, snapshot, status, imageDigest, artifactSizeBytes, publishDurationMs)
 		if err == nil {
 			return
 		}
@@ -277,7 +298,7 @@ func sendCompleteMessage(ctx context.Context, snapshot entity.SnapshotRequest, s
 		Msg("Failed to send snapshot reply after all retries - interceptor may be stuck")
 }
 
-func trySendCompleteMessage(ctx context.Context, snapshot entity.SnapshotRequest, status string, imageDigest string) error {
+func trySendCompleteMessage(ctx context.Context, snapshot entity.SnapshotRequest, status string, imageDigest string, artifactSizeBytes int64, publishDurationMs int64) error {
 	replyTarget := os.Getenv("CR_DAEMON_REPLY_TARGET")
 
 	// Create connection with timeout
@@ -303,6 +324,8 @@ func trySendCompleteMessage(ctx context.Context, snapshot entity.SnapshotRequest
 		LatestRequest:      snapshot.LatestRequest,
 		SnapshotGeneration: snapshot.SnapshotGeneration,
 		ImageDigest:        imageDigest,
+		ArtifactSizeBytes:  artifactSizeBytes,
+		PublishDurationMs:  publishDurationMs,
 	})
 	if err != nil {
 		log.Error().Err(err).
@@ -317,6 +340,8 @@ func trySendCompleteMessage(ctx context.Context, snapshot entity.SnapshotRequest
 		Str("status", status).
 		Uint64("generation", snapshot.SnapshotGeneration).
 		Str("image_digest", imageDigest).
+		Int64("artifact_size_bytes", artifactSizeBytes).
+		Int64("publish_duration_ms", publishDurationMs).
 		Bool("ack", reply.Response).
 		Msg("Snapshot reply sent")
 

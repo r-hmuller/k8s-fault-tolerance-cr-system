@@ -39,6 +39,7 @@ message ReplySnapshotRequest {
   uint64 snapshotGeneration = 6;
   string imageDigest = 7;
   int64 artifactSizeBytes = 8;
+  int64 publishDurationMs = 9;
 }
 
 message AckResponse {
