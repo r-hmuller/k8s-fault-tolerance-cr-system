@@ -25,6 +25,7 @@ class Mutant:
     replacement: str
     module_dir: str
     go_pkg: str
+    go_run: str = ""
 
 
 MUTANTS: list[Mutant] = [
@@ -156,12 +157,92 @@ MUTANTS: list[Mutant] = [
         module_dir="k8s-cr-daemon",
         go_pkg=".",
     ),
+    Mutant(
+        id="M17_k8s_ignores_named_container_selection",
+        rel_path="k8s-cr-daemon/k8s/api.go",
+        target="\tfor _, c := range pod.Spec.Containers {\n\t\tif c.Name == target {\n\t\t\treturn c, nil\n\t\t}\n\t}",
+        replacement="\treturn pod.Spec.Containers[0], nil\n\tfor _, c := range pod.Spec.Containers {\n\t\tif c.Name == target {\n\t\t\treturn c, nil\n\t\t}\n\t}",
+        module_dir="k8s-cr-daemon",
+        go_pkg="./k8s",
+    ),
+    Mutant(
+        id="M18_k8s_select_pod_ignores_running_preference",
+        rel_path="k8s-cr-daemon/k8s/api.go",
+        target="\t\tif pod.Status.Phase == v1.PodRunning && pod.DeletionTimestamp == nil {\n\t\t\treturn *pod, true\n\t\t}",
+        replacement="\t\treturn *pod, true",
+        module_dir="k8s-cr-daemon",
+        go_pkg="./k8s",
+    ),
+    Mutant(
+        id="M19_k8s_clientset_rebuilt_every_call",
+        rel_path="k8s-cr-daemon/k8s/api.go",
+        target="\tif cachedClientset != nil {\n\t\treturn cachedClientset, cachedRestConfig, nil\n\t}",
+        replacement="\tif false && cachedClientset != nil {\n\t\treturn cachedClientset, cachedRestConfig, nil\n\t}",
+        module_dir="k8s-cr-daemon",
+        go_pkg="./k8s",
+    ),
+    Mutant(
+        id="M20_k8s_hardcodes_kv_test_restore_tag",
+        rel_path="k8s-cr-daemon/k8s/api.go",
+        target="\trestoreTag := config.GetBaseRestoreTag(snapshotRequest.ServiceName)",
+        replacement="\trestoreTag := \"localhost/kv-test-base:restore\"",
+        module_dir="k8s-cr-daemon",
+        go_pkg="./k8s",
+    ),
+    Mutant(
+        id="M21_k8s_hardcodes_registry_namespace",
+        rel_path="k8s-cr-daemon/k8s/api.go",
+        target="\treturn fmt.Sprintf(\"%s/%s:%s\", server, serviceName, tag)",
+        replacement="\treturn fmt.Sprintf(\"%s/rodrigohmuller/%s:%s\", server, serviceName, tag)",
+        module_dir="k8s-cr-daemon",
+        go_pkg="./k8s",
+    ),
+    Mutant(
+        id="M22_k8s_detector_ignores_container_id_change",
+        rel_path="interceptor-grpc/heartbeat/detector.go",
+        target="\tchanged := id.PodUID != d.baseline.PodUID ||\n\t\tid.ContainerID != d.baseline.ContainerID ||\n\t\tid.RestartCount > d.baseline.RestartCount",
+        replacement="\tchanged := id.PodUID != d.baseline.PodUID ||\n\t\tid.RestartCount > d.baseline.RestartCount",
+        module_dir="interceptor-grpc",
+        go_pkg="./heartbeat",
+        go_run="TestK8sPodDetector|TestParseTargetPodIdentity|TestRunDetectorCheck|TestCanaryDetector|TestHealthState",
+    ),
+    Mutant(
+        id="M23_k8s_detector_treats_not_ready_as_clean",
+        rel_path="interceptor-grpc/heartbeat/detector.go",
+        target="\tif !found || !id.Ready {\n\t\treturn VerdictUnknown, nil\n\t}",
+        replacement="\tif !found || !id.Ready {\n\t\treturn VerdictClean, nil\n\t}",
+        module_dir="interceptor-grpc",
+        go_pkg="./heartbeat",
+        go_run="TestK8sPodDetector|TestParseTargetPodIdentity|TestRunDetectorCheck|TestCanaryDetector|TestHealthState",
+    ),
+    Mutant(
+        id="M24_detector_clears_verdict_before_replay",
+        rel_path="interceptor-grpc/heartbeat/heartBeatMonitor.go",
+        target="\tif verdict == VerdictRegression {\n\t\tstateRegressionRecovery()\n\t}\n\tif crController.CanaryVerdictPending.Swap(false) {",
+        replacement="\tif crController.CanaryVerdictPending.Swap(false) {\n\t\tlog.Warn().Str(\"detector\", detector.Name()).Msg(\"Recovery detector verdict delivered: gate may reopen\")\n\t}\n\tif verdict == VerdictRegression {\n\t\tstateRegressionRecovery()\n\t}\n\tif false {",
+        module_dir="interceptor-grpc",
+        go_pkg="./heartbeat",
+        go_run="TestK8sPodDetector|TestParseTargetPodIdentity|TestRunDetectorCheck|TestCanaryDetector|TestHealthState",
+    ),
+    Mutant(
+        id="M25_health_reopens_gate_while_verdict_pending",
+        rel_path="interceptor-grpc/heartbeat/heartBeatMonitor.go",
+        target="\tif h.succeeded > 5 && !crController.CanaryVerdictPending.Load() {",
+        replacement="\tif h.succeeded > 5 {",
+        module_dir="interceptor-grpc",
+        go_pkg="./heartbeat",
+        go_run="TestK8sPodDetector|TestParseTargetPodIdentity|TestRunDetectorCheck|TestCanaryDetector|TestHealthState",
+    ),
 ]
 
 
-def run_go_test(module_dir: str, go_pkg: str) -> subprocess.CompletedProcess[str]:
+def run_go_test(module_dir: str, go_pkg: str, go_run: str = "") -> subprocess.CompletedProcess[str]:
+    cmd = ["go", "test", "-count=1"]
+    if go_run:
+        cmd.extend(["-run", go_run])
+    cmd.append(go_pkg)
     return subprocess.run(
-        ["go", "test", "-count=1", go_pkg],
+        cmd,
         cwd=REPO_ROOT / module_dir,
         capture_output=True,
         text=True,
@@ -195,7 +276,7 @@ def main() -> int:
         mutated = original.replace(m.target, m.replacement, 1)
         try:
             path.write_text(mutated, encoding="utf-8")
-            proc = run_go_test(m.module_dir, m.go_pkg)
+            proc = run_go_test(m.module_dir, m.go_pkg, m.go_run)
         finally:
             path.write_text(original, encoding="utf-8")
 
