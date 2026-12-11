@@ -102,24 +102,21 @@ func releaseSnapshotLocks() {
 }
 
 func generateSnapshot(ctx context.Context, gen uint64) {
-	// Block new requests first
-	crController.IsDoingSnapshot.Store(true)
+	// Block new requests atomically under TrafficGate's admission lock so no
+	// concurrent handler can slip past and race with in-flight draining.
+	crController.CloseForSnapshot()
 	log.Info().Uint64("generation", gen).Msg("Snapshot started: blocking new requests")
 
-	// Wait for all in-flight HTTP requests to complete
-	waitDone := make(chan struct{})
-	go func() {
-		crController.InFlightRequests.Wait()
-		close(waitDone)
-	}()
-
 	maxWaitTime := time.Duration(config.GetSnapshotDrainTimeout()) * time.Second
-	select {
-	case <-waitDone:
+	if crController.WaitForInFlight(maxWaitTime) {
 		log.Info().Dur("drain_timeout", maxWaitTime).Msg("All in-flight requests drained")
-	case <-time.After(maxWaitTime):
+	} else {
 		log.Warn().Dur("drain_timeout", maxWaitTime).Msg("Timeout waiting for in-flight requests, proceeding with snapshot")
 	}
+
+	// Close idle keep-alive sockets toward the backend: CRIU requires zero open
+	// TCP connections on the target container at dump time.
+	crController.DrainConnections()
 
 	snapshotRequest := &protos.CreateSnapshotRequest{
 		ServiceName:        config.GetServiceName(),

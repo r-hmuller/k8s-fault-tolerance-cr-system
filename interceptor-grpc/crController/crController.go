@@ -11,6 +11,7 @@ import (
 	"github.com/rs/zerolog/log"
 	"google.golang.org/grpc"
 	"interceptor-grpc/config"
+	"interceptor-grpc/gate"
 
 	failurepb "github.com/r-hmuller/k8s-fault-tolerance-cr-system/api/failurepb"
 	snapshotpb "github.com/r-hmuller/k8s-fault-tolerance-cr-system/api/snapshotpb"
@@ -22,6 +23,60 @@ var IsPublishingSnapshot atomic.Bool
 var IsRestoringSnapshot atomic.Bool
 var IsContainerUnavailable atomic.Bool
 var InFlightRequests sync.WaitGroup
+
+// TrafficGate coordinates event-driven traffic admission and race-free
+// in-flight draining across snapshot and recovery cycles.
+var TrafficGate = gate.NewBarrier(isTrafficGateClosed)
+
+func isTrafficGateClosed() bool {
+	return IsDoingSnapshot.Load() || IsRestoringSnapshot.Load() || IsContainerUnavailable.Load()
+}
+
+// CloseForSnapshot closes the traffic gate under TrafficGate's admission lock
+// so no concurrent TryAcquireInFlight can slip past and race with draining.
+func CloseForSnapshot() {
+	TrafficGate.Mutate(func() {
+		IsDoingSnapshot.Store(true)
+	})
+}
+
+// SetContainerUnavailable updates IsContainerUnavailable under the gate lock
+// and wakes any goroutines waiting for the gate to reopen.
+func SetContainerUnavailable(unavailable bool) {
+	TrafficGate.Mutate(func() {
+		IsContainerUnavailable.Store(unavailable)
+	})
+}
+
+// WaitTrafficGateOpen waits until snapshot/restore/unavailable flags clear,
+// waking immediately on gate notifications without a 50ms spin-loop.
+func WaitTrafficGateOpen(ctx context.Context, timeout time.Duration) error {
+	return TrafficGate.WaitOpen(ctx, timeout)
+}
+
+// TryAcquireInFlight atomically verifies the traffic gate is open and admits
+// one in-flight request. Returns a release callback and true on success.
+func TryAcquireInFlight() (func(), bool) {
+	if !TrafficGate.TryAcquire() {
+		return nil, false
+	}
+	InFlightRequests.Add(1)
+	return func() {
+		InFlightRequests.Done()
+		TrafficGate.Release()
+	}, true
+}
+
+// AcquireInFlightForQueue registers an already-admitted recovery queue item as
+// in-flight so snapshot/recovery draining waits for it to complete.
+func AcquireInFlightForQueue() func() {
+	TrafficGate.AcquireUnconditional()
+	InFlightRequests.Add(1)
+	return func() {
+		InFlightRequests.Done()
+		TrafficGate.Release()
+	}
+}
 
 var activeSnapshotGen atomic.Uint64
 var canaryHookRanForCurrent atomic.Bool
@@ -53,9 +108,11 @@ func GetLatestSnapshotDigest() string {
 // ReleaseFreezeGate unblocks client traffic after the CRIU dump finishes (or times out),
 // without advancing the durability watermark or releasing the background publish lock.
 func ReleaseFreezeGate() {
-	if IsDoingSnapshot.Swap(false) {
-		LastTrafficRelease.Store(time.Now().UnixNano())
-	}
+	TrafficGate.Mutate(func() {
+		if IsDoingSnapshot.Swap(false) {
+			LastTrafficRelease.Store(time.Now().UnixNano())
+		}
+	})
 }
 
 // ReleaseSnapshotCycle clears both the traffic gate (if still held) and the background
@@ -107,7 +164,7 @@ var CanaryVerdictPending atomic.Bool
 type ReprocessCallback func(data config.RequestData)
 
 var reprocessCallback ReprocessCallback
-var drainConnectionsCallback func()
+var drainConnectionsCallback atomic.Pointer[func()]
 
 // snapshotCompletedHook roda quando um snapshot conclui (Reply "completed"),
 // ainda com o tráfego bloqueado. Registrado pelo heartbeat (que importa este
@@ -127,9 +184,21 @@ func RegisterReprocessCallback(callback ReprocessCallback) {
 }
 
 // RegisterDrainConnectionsCallback registra a função que fecha conexões keep-alive
-// antes do checkpoint. Deve ser chamada antes do primeiro StopRequests.
+// antes do checkpoint. Deve ser chamada antes do primeiro snapshot ou StopRequests.
 func RegisterDrainConnectionsCallback(fn func()) {
-	drainConnectionsCallback = fn
+	if fn == nil {
+		drainConnectionsCallback.Store(nil)
+		return
+	}
+	drainConnectionsCallback.Store(&fn)
+}
+
+// DrainConnections invokes the registered keep-alive connection drain callback,
+// ensuring zero open TCP sockets remain toward the backend before a CRIU dump.
+func DrainConnections() {
+	if fn := drainConnectionsCallback.Load(); fn != nil && *fn != nil {
+		(*fn)()
+	}
 }
 
 type server struct {
@@ -138,14 +207,14 @@ type server struct {
 }
 
 func (s *server) StopRequests(_ context.Context, _ *failurepb.RestoreRequest) (*failurepb.RestoreResponse, error) {
-	IsContainerUnavailable.Store(true)
-	IsRestoringSnapshot.Store(true)
+	TrafficGate.Mutate(func() {
+		IsContainerUnavailable.Store(true)
+		IsRestoringSnapshot.Store(true)
+	})
 	// Aguarda todos os requests em voo terminarem, depois drena o pool de conexões
 	// keep-alive. O CRIU requer zero conexões TCP abertas no momento do dump.
-	InFlightRequests.Wait()
-	if drainConnectionsCallback != nil {
-		drainConnectionsCallback()
-	}
+	WaitForInFlight(0)
+	DrainConnections()
 	return &failurepb.RestoreResponse{Message: true}, nil
 }
 
@@ -153,8 +222,10 @@ func (s *server) ReprocessRequests(_ context.Context, _ *failurepb.RestoreReques
 	n := ReplayBufferedRequests()
 	log.Info().Int("replayed", n).Msg("ReprocessRequests: buffered requests queued for replay")
 
-	IsRestoringSnapshot.Store(false)
-	IsContainerUnavailable.Store(false)
+	TrafficGate.Mutate(func() {
+		IsRestoringSnapshot.Store(false)
+		IsContainerUnavailable.Store(false)
+	})
 
 	return &failurepb.RestoreResponse{Message: true}, nil
 }
@@ -254,6 +325,12 @@ func (s *server) Reply(_ context.Context, replySnapshot *snapshotpb.ReplySnapsho
 		if replySnapshot.ImageDigest != "" {
 			latestSnapshotDigest.Store(replySnapshot.ImageDigest)
 		}
+		if replySnapshot.ArtifactSizeBytes > 0 {
+			Metrics.LastArtifactSizeBytes.Store(replySnapshot.ArtifactSizeBytes)
+		}
+		if replySnapshot.PublishDurationMs > 0 {
+			Metrics.LastPublishDurationMs.Store(replySnapshot.PublishDurationMs)
+		}
 		config.UpdateRequestsToSnapshoted(replySnapshot.LatestRequest)
 		Metrics.SnapshotsCompleted.Add(1)
 	} else {
@@ -282,12 +359,12 @@ func IsUnavailable() bool {
 }
 
 func PodBeganRestarting(w http.ResponseWriter, _ *http.Request) {
-	IsContainerUnavailable.Store(true)
+	SetContainerUnavailable(true)
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func PodEndedRestarting(w http.ResponseWriter, _ *http.Request) {
-	IsContainerUnavailable.Store(false)
+	SetContainerUnavailable(false)
 	w.WriteHeader(http.StatusNoContent)
 }
 

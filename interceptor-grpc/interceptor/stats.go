@@ -37,6 +37,8 @@ type StatsResponse struct {
 		SnapshotsFailed        uint64 `json:"snapshots_failed"`
 		StaleSnapshotCallbacks uint64 `json:"stale_snapshot_callbacks"`
 		LastFreezeDurationMs   int64  `json:"last_freeze_duration_ms"`
+		LastPublishDurationMs  int64  `json:"last_publish_duration_ms"`
+		LastArtifactSizeBytes  int64  `json:"last_artifact_size_bytes"`
 		StateRegressions       uint64 `json:"state_regressions"`
 		ReplayedRequests       uint64 `json:"replayed_requests"`
 		InFlightWaitTimeouts   uint64 `json:"in_flight_wait_timeouts"`
@@ -75,6 +77,8 @@ func CollectStats() StatsResponse {
 	s.Counters.SnapshotsFailed = m.SnapshotsFailed.Load()
 	s.Counters.StaleSnapshotCallbacks = m.StaleSnapshotCallbacks.Load()
 	s.Counters.LastFreezeDurationMs = m.LastFreezeDurationMs.Load()
+	s.Counters.LastPublishDurationMs = m.LastPublishDurationMs.Load()
+	s.Counters.LastArtifactSizeBytes = m.LastArtifactSizeBytes.Load()
 	s.Counters.StateRegressions = m.StateRegressions.Load()
 	s.Counters.ReplayedRequests = m.ReplayedRequests.Load()
 	s.Counters.InFlightWaitTimeouts = m.InFlightWaitTimeouts.Load()

@@ -191,6 +191,8 @@ func TestTwoPhaseDumpFrozenReleasesTrafficWithoutMarkingSnapshoted(t *testing.T)
 		LatestRequest:      reqBeforeCut,
 		SnapshotGeneration: gen,
 		ImageDigest:        "sha256:deadbeef",
+		ArtifactSizeBytes:  96 * 1024 * 1024,
+		PublishDurationMs:  4120,
 	}); err != nil {
 		t.Fatalf("Reply returned error: %v", err)
 	}
@@ -203,6 +205,12 @@ func TestTwoPhaseDumpFrozenReleasesTrafficWithoutMarkingSnapshoted(t *testing.T)
 	}
 	if GetLatestSnapshotDigest() != "sha256:deadbeef" {
 		t.Fatalf("latest digest=%q, want sha256:deadbeef", GetLatestSnapshotDigest())
+	}
+	if Metrics.LastArtifactSizeBytes.Load() != 96*1024*1024 {
+		t.Fatalf("LastArtifactSizeBytes=%d, want %d", Metrics.LastArtifactSizeBytes.Load(), 96*1024*1024)
+	}
+	if Metrics.LastPublishDurationMs.Load() != 4120 {
+		t.Fatalf("LastPublishDurationMs=%d, want 4120", Metrics.LastPublishDurationMs.Load())
 	}
 	if IsPublishingSnapshot.Load() {
 		t.Fatal("IsPublishingSnapshot must be cleared after Reply")

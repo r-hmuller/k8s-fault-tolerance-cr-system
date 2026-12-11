@@ -23,10 +23,7 @@ var bufferFullLogged atomic.Bool
 
 var lock = &sync.RWMutex{}
 var singleInstance *http.Client
-
-// Tempo máximo que um request enfileirado espera o ciclo de recuperação
-// (snapshot/restore + drenagem da fila). Igual ao timeout do spin-gate.
-const queueWaitTimeout = 5 * time.Minute
+var singleInstanceTimeout time.Duration
 
 // QueueHttpRequest carrega uma CÓPIA do request (nunca o *http.Request ou o
 // ResponseWriter vivos, que morrem quando o handler retorna). RespCh != nil
@@ -42,33 +39,48 @@ func ProcessQueue() {
 }
 
 func processQueue(ctx context.Context) {
+	fallback := time.NewTicker(10 * time.Millisecond)
+	defer fallback.Stop()
+
 	for {
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			return
-		case <-time.After(50 * time.Millisecond):
 		}
 
-		// Skip processing if container is unavailable, but don't exit the loop
 		if crController.IsContainerUnavailable.Load() {
 			crController.IsRunningPendingRequestQueue.Store(false)
+			select {
+			case <-ctx.Done():
+				return
+			case <-crController.TrafficGate.StateChanged():
+			case <-fallback.C:
+			}
 			continue
 		}
 
-		// Skip if queue is empty, but keep the loop running
 		if QueueLength.Load() == 0 {
 			crController.IsRunningPendingRequestQueue.Store(false)
+			select {
+			case <-ctx.Done():
+				return
+			case <-queueNotify:
+			case <-fallback.C:
+			}
 			continue
 		}
 
-		// Skip if snapshot or restore is in progress
 		if crController.IsDoingSnapshot.Load() || crController.IsRestoringSnapshot.Load() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-crController.TrafficGate.StateChanged():
+			case <-fallback.C:
+			}
 			continue
 		}
 
-		// Drena a fila em ordem, aguardando a resposta de cada envio antes de
-		// retirar o próximo item. Não há pausa de 50ms entre os itens: o tick
-		// serve somente para esperar enquanto a fila está vazia ou bloqueada.
+		// Drena a fila em ordem (sempre esvaziando replayQueue antes de liveQueue),
+		// aguardando a resposta de cada envio antes de retirar o próximo item.
 		// Requisições normais continuam paralelas quando a fila está vazia.
 		for QueueLength.Load() > 0 {
 			if ctx.Err() != nil {
@@ -85,12 +97,12 @@ func processQueue(ctx context.Context) {
 			if err != nil {
 				break
 			}
-			crController.InFlightRequests.Add(1)
+			releaseInFlight := crController.AcquireInFlightForQueue()
 			// Replay-only items (no waiting client) were taken out of the
 			// buffer just before being queued, so re-registering them must
 			// never be refused by the buffer cap.
 			res := forwardBuffered(request.Data, request.RespCh == nil)
-			crController.InFlightRequests.Done()
+			releaseInFlight()
 			if request.RespCh != nil {
 				// Canal buffered(1): se o handler já desistiu (timeout/
 				// desconexão), o send não bloqueia e o resultado é descartado.
@@ -104,17 +116,14 @@ func processQueue(ctx context.Context) {
 }
 
 func Handler(w http.ResponseWriter, r *http.Request) {
-	startTime := time.Now()
-	timeout := 5 * time.Minute
+	waitTimeout := time.Duration(config.GetHandlerWaitTimeout()) * time.Second
 
-	for crController.IsDoingSnapshot.Load() ||
-		crController.IsRestoringSnapshot.Load() ||
-		crController.IsContainerUnavailable.Load() {
-		if time.Since(startTime) > timeout {
-			http.Error(w, "request timed out while waiting for container to be available", http.StatusBadGateway)
+	if err := crController.WaitTrafficGateOpen(r.Context(), waitTimeout); err != nil {
+		if errors.Is(err, context.Canceled) {
 			return
 		}
-		time.Sleep(50 * time.Millisecond)
+		http.Error(w, "request timed out while waiting for container to be available", http.StatusBadGateway)
+		return
 	}
 
 	// Copia o request inteiro aqui: o *http.Request e o ResponseWriter só são
@@ -133,29 +142,35 @@ func Handler(w http.ResponseWriter, r *http.Request) {
 		Body:   body,
 	}
 
-	if crController.IsUnavailable() || QueueLength.Load() > 0 ||
-		crController.IsRunningPendingRequestQueue.Load() {
-		// Fila de recuperação: o handler fica bloqueado esperando o resultado
-		// pelo canal — é ele quem escreve a resposta, nunca o worker. Sem isso
-		// o net/http finaliza a resposta como 200 vazio assim que o handler
-		// retorna, e o worker escreveria num writer morto.
-		respCh := make(chan config.Result, 1)
-		AddRequestToQueue(QueueHttpRequest{Data: data, RespCh: respCh})
-		select {
-		case res := <-respCh:
-			writeResult(w, res)
-		case <-r.Context().Done():
-			// Cliente desconectou. O worker ainda aplica o request (estado);
-			// o canal buffered absorve o resultado sem bloquear ninguém.
-		case <-time.After(queueWaitTimeout):
-			http.Error(w, "timed out waiting for recovery queue", http.StatusGatewayTimeout)
+	// Fast path: se não há drenagem de fila em curso e conseguimos admitir
+	// atomicamente no TrafficGate (sem corrida com CloseForSnapshot/WaitForInFlight),
+	// encaminha em paralelo diretamente. Caso contrário, enfileira na liveQueue.
+	if !crController.IsUnavailable() && QueueLength.Load() == 0 &&
+		!crController.IsRunningPendingRequestQueue.Load() {
+		if release, ok := crController.TryAcquireInFlight(); ok {
+			defer release()
+			writeResult(w, forwardBuffered(data, false))
+			return
 		}
-		return
 	}
 
-	crController.InFlightRequests.Add(1)
-	defer crController.InFlightRequests.Done()
-	writeResult(w, forwardBuffered(data, false))
+	// Fila de recuperação: o handler fica bloqueado esperando o resultado
+	// pelo canal — é ele quem escreve a resposta, nunca o worker. Sem isso
+	// o net/http finaliza a resposta como 200 vazio assim que o handler
+	// retorna, e o worker escreveria num writer morto.
+	respCh := make(chan config.Result, 1)
+	AddRequestToQueue(QueueHttpRequest{Data: data, RespCh: respCh})
+	timer := time.NewTimer(waitTimeout)
+	defer timer.Stop()
+	select {
+	case res := <-respCh:
+		writeResult(w, res)
+	case <-r.Context().Done():
+		// Cliente desconectou. O worker ainda aplica o request (estado);
+		// o canal buffered absorve o resultado sem bloquear ninguém.
+	case <-timer.C:
+		http.Error(w, "timed out waiting for recovery queue", http.StatusGatewayTimeout)
+	}
 }
 
 // forwardBuffered registra o request no buffer de reprocess, encaminha pra
@@ -191,13 +206,43 @@ func forwardBuffered(data config.RequestData, replay bool) config.Result {
 	return res
 }
 
+func isHopByHopHeader(name string) bool {
+	switch strings.ToLower(name) {
+	case "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+		"te", "trailers", "transfer-encoding", "upgrade", "content-length":
+		return true
+	default:
+		return false
+	}
+}
+
 func writeResult(w http.ResponseWriter, res config.Result) {
+	dst := w.Header()
+	for name, values := range res.Header {
+		if isHopByHopHeader(name) {
+			continue
+		}
+		for _, v := range values {
+			dst.Add(name, v)
+		}
+	}
 	w.WriteHeader(res.Status)
 	if len(res.Body) > 0 {
 		if _, err := w.Write(res.Body); err != nil {
 			log.Err(err).Msg("Error writing response")
 		}
 	}
+}
+
+func buildUpstreamURL(baseURL, path, query string) string {
+	base := strings.TrimRight(baseURL, "/")
+	if path != "" && !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	if query == "" {
+		return base + path
+	}
+	return base + path + "?" + query
 }
 
 func sendRequest(data config.RequestData, uuid uint64) config.Result {
@@ -207,7 +252,7 @@ func sendRequest(data config.RequestData, uuid uint64) config.Result {
 	if direct := config.GetDirectApplicationURL(); direct != "" {
 		baseURL = direct
 	}
-	fullPath := baseURL + data.Path + "?" + data.Query
+	fullPath := buildUpstreamURL(baseURL, data.Path, data.Query)
 
 	req, err := http.NewRequest(data.Method, fullPath, bytes.NewReader(data.Body))
 	if err != nil {
@@ -236,7 +281,12 @@ func sendRequest(data config.RequestData, uuid uint64) config.Result {
 		log.Err(closeErr).Msg("Error closing response body")
 		return config.Result{Status: 500}
 	}
-	return config.Result{Status: resp.StatusCode, Body: body, ApplyOrder: parseApplyOrder(resp.Header)}
+	return config.Result{
+		Status:     resp.StatusCode,
+		Header:     resp.Header.Clone(),
+		Body:       body,
+		ApplyOrder: parseApplyOrder(resp.Header),
+	}
 }
 
 // parseApplyOrder reads the backend's apply order from the response; 0 when
@@ -256,17 +306,16 @@ func parseApplyOrder(h http.Header) uint64 {
 func getHttpClient() *http.Client {
 	// Handler pode enviar requisições normais em paralelo, e DrainConnections
 	// pode substituir o cliente. Toda leitura e escrita usa o mesmo mutex.
+	desiredTimeout := time.Duration(config.GetUpstreamTimeout()) * time.Second
 	lock.Lock()
 	defer lock.Unlock()
-	if singleInstance == nil {
+	if singleInstance == nil || singleInstanceTimeout != desiredTimeout {
 		tr := &http.Transport{
 			MaxIdleConns: 0,
 			// 4096 (era 200): no flush pós-snapshot o interceptor abre
-			// milhares de conexões simultâneas pro kv; com pool pequeno o
-			// excedente é FECHADO após o uso e vira TIME_WAIT (60s) no
-			// lado do interceptor → as ~28K portas efêmeras do pod esgotam
-			// (EADDRNOTAVAIL) e até health/canário param de conseguir
-			// discar. Pool grande = reuso em vez de churn.
+			// milhares de conexões simultâneas pro backend; com pool pequeno o
+			// excedente é FECHADO após o uso e vira TIME_WAIT (60s) no lado do
+			// interceptor -> esgota portas efêmeras (EADDRNOTAVAIL).
 			MaxIdleConnsPerHost: 4096,
 			IdleConnTimeout:     90 * time.Second,
 			DisableCompression:  true,
@@ -277,7 +326,11 @@ func getHttpClient() *http.Client {
 			// conexões TCP abertas no momento do dump).
 			DisableKeepAlives: false,
 		}
-		singleInstance = &http.Client{Transport: tr}
+		singleInstance = &http.Client{
+			Transport: tr,
+			Timeout:   desiredTimeout,
+		}
+		singleInstanceTimeout = desiredTimeout
 	}
 	return singleInstance
 }
@@ -290,6 +343,7 @@ func DrainConnections() {
 	if singleInstance != nil {
 		singleInstance.CloseIdleConnections()
 		singleInstance = nil // novo cliente criado pos-restore
+		singleInstanceTimeout = 0
 	}
 }
 

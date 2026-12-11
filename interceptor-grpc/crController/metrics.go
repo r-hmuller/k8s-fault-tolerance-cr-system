@@ -15,6 +15,8 @@ var Metrics struct {
 	SnapshotsFailed          atomic.Uint64 // DumpFrozen or Reply failure
 	StaleSnapshotCallbacks   atomic.Uint64 // DumpFrozen or Reply ignored due to mismatched generation
 	LastFreezeDurationMs     atomic.Int64  // duration of the latest CRIU freeze in milliseconds
+	LastPublishDurationMs    atomic.Int64  // duration of the latest OCI build+push in milliseconds
+	LastArtifactSizeBytes    atomic.Int64  // size in bytes of the latest checkpoint tar artifact
 	StateRegressions         atomic.Uint64 // canary detected a restore from an older checkpoint
 	ReplayedRequests         atomic.Uint64 // requests handed to the recovery queue
 	InFlightWaitTimeouts     atomic.Uint64 // replay started with requests still in flight
@@ -24,22 +26,27 @@ var Metrics struct {
 }
 
 // WaitForInFlight blocks until every request already admitted through the gate
-// has finished, or the timeout expires (returns false). Recovery uses it before
-// replaying: a request that passed the gate just before it closed would
-// otherwise run against the restored state concurrently with, and possibly
-// ahead of, the older requests being replayed.
+// has finished, or the timeout expires (returns false). When timeout <= 0, it
+// waits without deadline. Recovery and snapshot draining use it before acting.
 func WaitForInFlight(timeout time.Duration) bool {
 	done := make(chan struct{})
 	go func() {
+		TrafficGate.WaitDrained(0)
 		InFlightRequests.Wait()
 		close(done)
 	}()
+	if timeout <= 0 {
+		<-done
+		return true
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case <-done:
 		return true
-	case <-time.After(timeout):
+	case <-timer.C:
 		Metrics.InFlightWaitTimeouts.Add(1)
-		log.Warn().Dur("timeout", timeout).Msg("Timeout waiting for in-flight requests before replay, proceeding")
+		log.Warn().Dur("timeout", timeout).Msg("Timeout waiting for in-flight requests, proceeding")
 		return false
 	}
 }

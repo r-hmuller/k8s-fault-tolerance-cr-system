@@ -52,6 +52,16 @@ func TestGenerateSnapshotDrainsInFlightAndSendsGeneration(t *testing.T) {
 	freezeTimeout = 5 * time.Second
 	replyTimeout = 10 * time.Second
 
+	var drainedBeforeCreate bool
+	var drainCalls int
+	crController.RegisterDrainConnectionsCallback(func() {
+		drainCalls++
+		if len(createCalled) == 0 {
+			drainedBeforeCreate = true
+		}
+	})
+	t.Cleanup(func() { crController.RegisterDrainConnectionsCallback(nil) })
+
 	crController.InFlightRequests.Add(1)
 	gen := uint64(11)
 	snapshotGeneration.Store(gen)
@@ -91,6 +101,9 @@ func TestGenerateSnapshotDrainsInFlightAndSendsGeneration(t *testing.T) {
 	}
 	if got.ContainerName != "redis-main" || got.LabelSelector != "app=redis-svc" {
 		t.Fatalf("expected target container/selector propagation, got (%q, %q)", got.ContainerName, got.LabelSelector)
+	}
+	if drainCalls != 1 || !drainedBeforeCreate {
+		t.Fatalf("expected DrainConnections once before Create RPC, calls=%d beforeCreate=%v", drainCalls, drainedBeforeCreate)
 	}
 	if got.ServiceName != "redis-svc" || got.Namespace != "default" || got.RegistryName != "reg" {
 		t.Fatalf("unexpected CreateSnapshotRequest metadata: %+v", got)

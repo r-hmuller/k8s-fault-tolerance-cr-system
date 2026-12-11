@@ -95,7 +95,7 @@ func (h *healthState) handleProbe(statusCode int, err error, inGrace bool) {
 				// Morte confirmada => restore vem aí => exige veredito do
 				// detector antes de reabrir.
 				crController.CanaryVerdictPending.Store(true)
-				crController.IsContainerUnavailable.Store(true)
+				crController.SetContainerUnavailable(true)
 			}
 			return
 		}
@@ -106,7 +106,7 @@ func (h *healthState) handleProbe(statusCode int, err error, inGrace bool) {
 			h.failed++
 			if h.failed > 5 {
 				crController.CanaryVerdictPending.Store(true)
-				crController.IsContainerUnavailable.Store(true)
+				crController.SetContainerUnavailable(true)
 			}
 		}
 		return
@@ -126,7 +126,7 @@ func (h *healthState) handleProbe(statusCode int, err error, inGrace bool) {
 
 	if h.failed > 5 {
 		crController.CanaryVerdictPending.Store(true)
-		crController.IsContainerUnavailable.Store(true)
+		crController.SetContainerUnavailable(true)
 	}
 	if h.succeeded > 5 && crController.CanaryVerdictPending.Load() {
 		// Health saudável mas o detector ainda não deu veredito desde o
@@ -141,7 +141,7 @@ func (h *healthState) handleProbe(statusCode int, err error, inGrace bool) {
 		if crController.IsContainerUnavailable.Load() {
 			log.Warn().Msg("Recovery detected by heartbeat: unblocking traffic (replay delegated to recovery detector)")
 		}
-		crController.IsContainerUnavailable.Store(false)
+		crController.SetContainerUnavailable(false)
 	}
 }
 
@@ -259,13 +259,13 @@ func checkCanary(appURL string) bool {
 func stateRegressionRecovery() {
 	log.Warn().Uint64("last_canary", lastCanary).
 		Msg("State regression detected: backend restored from older checkpoint")
-	crController.IsContainerUnavailable.Store(true)
+	crController.SetContainerUnavailable(true)
 	crController.Metrics.StateRegressions.Add(1)
 	// Requests that passed the gate just before it closed are still running;
 	// let them finish so they cannot overtake the older requests being replayed.
 	crController.WaitForInFlight(time.Duration(config.GetSnapshotDrainTimeout()) * time.Second)
 	n := crController.ReplayBufferedRequests()
-	crController.IsContainerUnavailable.Store(false)
+	crController.SetContainerUnavailable(false)
 	log.Warn().Int("replayed", n).Msg("State regression recovery: buffered requests queued for replay")
 }
 
