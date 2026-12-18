@@ -28,6 +28,7 @@ const ApplyOrderHeader = "X-Apply-Order"
 // delivered back to the waiting handler through a channel.
 type Result struct {
 	Status int
+	Header http.Header
 	Body   []byte
 	// ApplyOrder is the backend's apply order for this request (0 = unknown).
 	ApplyOrder uint64

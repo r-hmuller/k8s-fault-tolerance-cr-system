@@ -1,6 +1,6 @@
 syntax = "proto3";
 
-option go_package = "github.com/rhmuller/interceptor-grpc/protos";
+option go_package = "github.com/r-hmuller/k8s-fault-tolerance-cr-system/api/failurepb";
 
 package protos;
 

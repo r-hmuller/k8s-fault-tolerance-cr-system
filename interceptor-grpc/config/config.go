@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -214,6 +215,65 @@ func GetSnapshotDrainTimeout() int {
 	n, err := strconv.Atoi(v)
 	if err != nil || n <= 0 {
 		return 30
+	}
+	return n
+}
+
+// GetRecoveryDetectorMode returns how state regression / backend restarts are
+// detected: "k8s" (Kubernetes Pod UID/containerID), "canary" (legacy kv-test
+// key), or "none" (external controller via gRPC). Defaults to "canary" when
+// unset for backwards compatibility with existing kv-test deployments.
+func GetRecoveryDetectorMode() string {
+	mode := strings.ToLower(strings.TrimSpace(os.Getenv("RECOVERY_DETECTOR_MODE")))
+	switch mode {
+	case "k8s", "canary", "none":
+		return mode
+	default:
+		return "canary"
+	}
+}
+
+func GetTargetContainerName() string {
+	return strings.TrimSpace(os.Getenv("TARGET_CONTAINER_NAME"))
+}
+
+func GetTargetLabelSelector() string {
+	return strings.TrimSpace(os.Getenv("TARGET_LABEL_SELECTOR"))
+}
+
+func GetK8sAPIURL() string {
+	return strings.TrimRight(strings.TrimSpace(os.Getenv("K8S_API_URL")), "/")
+}
+
+func GetK8sBearerToken() string {
+	return strings.TrimSpace(os.Getenv("K8S_BEARER_TOKEN"))
+}
+
+// GetHandlerWaitTimeout returns how long an incoming request waits for the gate
+// or recovery queue before timing out (env HANDLER_WAIT_TIMEOUT, seconds).
+// Defaults to 300s (5 minutes).
+func GetHandlerWaitTimeout() int {
+	v := strings.TrimSpace(os.Getenv("HANDLER_WAIT_TIMEOUT"))
+	if v == "" {
+		return 300
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return 300
+	}
+	return n
+}
+
+// GetUpstreamTimeout returns the HTTP client timeout (seconds) when forwarding
+// requests to the backend (env UPSTREAM_TIMEOUT). 0 means no client timeout.
+func GetUpstreamTimeout() int {
+	v := strings.TrimSpace(os.Getenv("UPSTREAM_TIMEOUT"))
+	if v == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return 0
 	}
 	return n
 }

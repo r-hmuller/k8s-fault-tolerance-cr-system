@@ -5,6 +5,7 @@ type KubeletSnapshot struct {
 	PodName          string
 	ContainerName    string
 	ServiceName      string
+	RegistryName     string
 	ContainerImage   string
 	ContainerImageID string
 }

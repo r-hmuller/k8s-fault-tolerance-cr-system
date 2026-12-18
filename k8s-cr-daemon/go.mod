@@ -5,13 +5,15 @@ go 1.22.0
 toolchain go1.22.5
 
 require (
-	github.com/containerd/containerd v1.7.16
+	github.com/r-hmuller/k8s-fault-tolerance-cr-system/api v0.0.0
 	github.com/rs/zerolog v1.33.0
 	google.golang.org/grpc v1.66.2
-	google.golang.org/protobuf v1.34.1
+	google.golang.org/protobuf v1.34.2
 	k8s.io/apimachinery v0.30.3
 	k8s.io/client-go v0.30.3
 )
+
+replace github.com/r-hmuller/k8s-fault-tolerance-cr-system/api => ../api
 
 require (
 	github.com/gorilla/websocket v1.5.0 // indirect

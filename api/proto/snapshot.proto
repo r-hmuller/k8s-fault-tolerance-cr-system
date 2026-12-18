@@ -1,0 +1,48 @@
+syntax = "proto3";
+
+option go_package = "github.com/r-hmuller/k8s-fault-tolerance-cr-system/api/snapshotpb";
+
+package protos;
+
+service SnapshotRPCService {
+  rpc Create(CreateSnapshotRequest) returns (AckResponse);
+  rpc DumpFrozen(DumpFrozenRequest) returns (AckResponse);
+  rpc Reply(ReplySnapshotRequest) returns (AckResponse);
+}
+
+message CreateSnapshotRequest {
+  string namespace = 1;
+  string serviceName = 2;
+  string registryName = 3;
+  uint64 latestRequest = 4;
+  uint64 snapshotGeneration = 5;
+  string containerName = 6;
+  string labelSelector = 7;
+}
+
+message DumpFrozenRequest {
+  string namespace = 1;
+  string serviceName = 2;
+  string registryName = 3;
+  string status = 4;
+  uint64 latestRequest = 5;
+  uint64 snapshotGeneration = 6;
+  int64 freezeDurationMs = 7;
+}
+
+message ReplySnapshotRequest {
+  string namespace = 1;
+  string serviceName = 2;
+  string registryName = 3;
+  string snapshotStatus = 4;
+  uint64 latestRequest = 5;
+  uint64 snapshotGeneration = 6;
+  string imageDigest = 7;
+  int64 artifactSizeBytes = 8;
+  int64 publishDurationMs = 9;
+}
+
+message AckResponse {
+  bool response = 1;
+  string error = 2;
+}

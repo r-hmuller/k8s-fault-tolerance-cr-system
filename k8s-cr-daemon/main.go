@@ -6,12 +6,11 @@ import (
 	"os"
 	"sync"
 
-	"github.com/containerd/containerd/namespaces"
 	"github.com/rs/zerolog/log"
 
+	pb "github.com/r-hmuller/k8s-fault-tolerance-cr-system/api/snapshotpb"
 	"github.com/r-hmuller/k8s-cr-daemon/config"
 	"github.com/r-hmuller/k8s-cr-daemon/entity"
-	pb "github.com/r-hmuller/k8s-cr-daemon/protos"
 	"github.com/r-hmuller/k8s-cr-daemon/snapshot"
 	"google.golang.org/grpc"
 )
@@ -37,21 +36,25 @@ func (s *server) Create(_ context.Context, in *pb.CreateSnapshotRequest) (*pb.Ac
 		Str("service_name", in.ServiceName).
 		Str("registry_name", in.RegistryName).
 		Uint64("latest_request", in.LatestRequest).
+		Uint64("snapshot_generation", in.SnapshotGeneration).
 		Msg("Snapshot request accepted, queuing for processing")
 
 	snapshotRequestChannel <- entity.SnapshotRequest{
-		Namespace:     in.Namespace,
-		ServiceName:   in.ServiceName,
-		RegistryName:  in.RegistryName,
-		LatestRequest: in.LatestRequest}
+		Namespace:          in.Namespace,
+		ServiceName:        in.ServiceName,
+		RegistryName:       in.RegistryName,
+		LatestRequest:      in.LatestRequest,
+		SnapshotGeneration: in.SnapshotGeneration,
+		ContainerName:      in.ContainerName,
+		LabelSelector:      in.LabelSelector,
+	}
 	return &pb.AckResponse{Response: true, Error: ""}, nil
 }
 
 func main() {
 	config.CheckConfig()
 
-	namespace := "default"
-	ctx := namespaces.WithNamespace(context.Background(), namespace)
+	ctx := context.Background()
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go listenGrpcServer()

@@ -5,9 +5,12 @@ go 1.22.0
 toolchain go1.23.0
 
 require (
+	github.com/r-hmuller/k8s-fault-tolerance-cr-system/api v0.0.0
 	google.golang.org/grpc v1.65.0
 	google.golang.org/protobuf v1.34.2
 )
+
+replace github.com/r-hmuller/k8s-fault-tolerance-cr-system/api => ../api
 
 require (
 	github.com/gorilla/mux v1.8.1 // indirect

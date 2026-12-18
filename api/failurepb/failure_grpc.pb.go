@@ -4,7 +4,7 @@
 // - protoc             v5.27.0
 // source: failure.proto
 
-package protos
+package failurepb
 
 import (
 	context "context"
@@ -92,7 +92,7 @@ type UnsafeFailureServiceServer interface {
 }
 
 func RegisterFailureServiceServer(s grpc.ServiceRegistrar, srv FailureServiceServer) {
-	// If the following call pancis, it indicates UnimplementedFailureServiceServer was
+	// If the following call panics, it indicates UnimplementedFailureServiceServer was
 	// embedded by pointer and is nil.  This will cause panics if an
 	// unimplemented method is ever invoked, so we test this at initialization
 	// time to prevent it from happening at runtime later due to I/O.
