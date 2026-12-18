@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -324,6 +323,26 @@ func GenerateKubeletSnapshot(ctx context.Context, data KubeletSnapshot) (string,
 	return snapshotResponse.Items[0], nil
 }
 
+func patchConfigDumpBytes(data []byte, imageName, imageID string) ([]byte, error) {
+	var cfg map[string]interface{}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return nil, fmt.Errorf("failed to parse config.dump: %w", err)
+	}
+
+	cfg["rootfsImage"] = imageName
+	cfg["rootfsImageName"] = imageName
+	if imageID != "" {
+		cfg["rootfsImageRef"] = imageID
+	}
+	cfg["image"] = map[string]interface{}{"image": imageName}
+
+	modifiedData, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("failed to serialize config.dump: %w", err)
+	}
+	return modifiedData, nil
+}
+
 func injectImageNameIntoCheckpoint(checkpointPath, imageName, imageID string) error {
 	origFile, err := os.Open(checkpointPath)
 	if err != nil {
@@ -365,32 +384,12 @@ func injectImageNameIntoCheckpoint(checkpointPath, imageName, imageID string) er
 				return fmt.Errorf("failed to read config.dump: %w", err)
 			}
 
-			var cfg map[string]interface{}
-			if err := json.Unmarshal(data, &cfg); err != nil {
-				origFile.Close()
-				tmpFile.Close()
-				os.Remove(tmpPath)
-				return fmt.Errorf("failed to parse config.dump: %w", err)
-			}
-
-			cfg["rootfsImage"] = imageName
-			cfg["rootfsImageName"] = imageName
-			if imageID != "" {
-				cfg["rootfsImageRef"] = imageID
-			}
-			// Extra defensivo p/ compat com cri-o antigos que liam image.image
-			// (ImageSpec) do config.dump p/ ContainerStatus.Image. No cri-o 1.32
-			// isto NÃO basta (o status vem de someNameOfTheImage, resolvido do
-			// rootfsImageRef); o fix real do pod-Ready é taguear a imagem-base no
-			// GetPodByName. Mantido como no-op inócuo.
-			cfg["image"] = map[string]interface{}{"image": imageName}
-
-			modifiedData, err := json.Marshal(cfg)
+			modifiedData, err := patchConfigDumpBytes(data, imageName, imageID)
 			if err != nil {
 				origFile.Close()
 				tmpFile.Close()
 				os.Remove(tmpPath)
-				return fmt.Errorf("failed to serialize config.dump: %w", err)
+				return err
 			}
 
 			hdr.Size = int64(len(modifiedData))
@@ -446,105 +445,8 @@ func injectImageNameIntoCheckpoint(checkpointPath, imageName, imageID string) er
 	return nil
 }
 
+// GenerateOCIImageFromSnapshotFile publica o checkpoint CRIU diretamente no
+// registry OCI via streaming HTTP (Nível 2 — zero buildah, zero escrita extra em disco).
 func GenerateOCIImageFromSnapshotFile(ctx context.Context, snapshot string, data KubeletSnapshot) (string, error) {
-	log.Info().
-		Str("service", data.ServiceName).
-		Str("snapshot_file", snapshot).
-		Msg("Building OCI image from snapshot file")
-
-	cmd := exec.CommandContext(ctx, "buildah", "from", "scratch")
-	output, err := cmd.Output()
-	if err != nil {
-		log.Error().Err(err).Str("service", data.ServiceName).Msg("Failed to run buildah from scratch")
-		return "", err
-	}
-
-	newcontainer := strings.TrimSuffix(string(output), "\n")
-	defer func() {
-		rmCmd := exec.Command("buildah", "rm", newcontainer)
-		if _, rmErr := rmCmd.Output(); rmErr != nil {
-			log.Warn().Err(rmErr).Str("service", data.ServiceName).Msg("buildah rm falhou (não-fatal)")
-		}
-	}()
-
-	if err := injectImageNameIntoCheckpoint(snapshot, data.ContainerImage, data.ContainerImageID); err != nil {
-		log.Error().Err(err).Str("service", data.ServiceName).Msg("Failed to inject rootfsImageName into config.dump")
-		return "", err
-	}
-	log.Info().Str("service", data.ServiceName).Str("container_image", data.ContainerImage).Msg("Injected rootfsImageName into config.dump")
-
-	cmd = exec.CommandContext(ctx, "buildah", "add", newcontainer, snapshot)
-	_, err = cmd.Output()
-	if err != nil {
-		log.Error().Err(err).Str("service", data.ServiceName).Msg("Failed to run buildah add")
-		return "", err
-	}
-
-	registryServer := config.GetRegistryURL()
-	if registryServer == "" {
-		registryServer = strings.TrimRight(strings.TrimSpace(data.RegistryName), "/")
-	}
-	registryImage := resolveRegistryImage(
-		registryServer,
-		config.GetRegistryNamespace(),
-		data.ServiceName,
-		config.GetRegistryTag(),
-	)
-
-	log.Info().
-		Str("service", data.ServiceName).
-		Str("container_name", data.ContainerName).
-		Str("container_image", data.ContainerImage).
-		Msg("Setting checkpoint annotations")
-
-	cmd = exec.CommandContext(ctx, "buildah", "config",
-		"--annotation=io.kubernetes.cri-o.annotations.checkpoint.name="+data.ContainerName,
-		"--annotation=io.kubernetes.cri-o.annotations.checkpoint.image.name="+data.ContainerImage,
-		newcontainer)
-	_, err = cmd.Output()
-	if err != nil {
-		log.Error().Err(err).Str("service", data.ServiceName).Msg("Failed to run buildah config")
-		return "", err
-	}
-
-	digestFile, err := os.CreateTemp("", "checkpoint-digest-*")
-	if err != nil {
-		log.Error().Err(err).Str("service", data.ServiceName).Msg("Failed to create temp digest file")
-		return "", err
-	}
-	digestPath := digestFile.Name()
-	digestFile.Close()
-	defer os.Remove(digestPath)
-
-	// OTIMIZAÇÃO (snapshot mais rápido): commit direto pro registry em vez de
-	// commit-local + push separado. Elimina a materialização local da imagem
-	// (~1GB) e a releitura no push. --disable-compression: registry é LAN local,
-	// comprimir custa mais CPU do que economiza em rede. O commit p/ docker://
-	// só retorna após o upload concluir -> preserva a invariante "responder
-	// 'completed' apenas após o registry confirmar o snapshot".
-	log.Info().
-		Str("registry_image", registryImage).
-		Msg("Committing image directly to registry")
-
-	tlsVerifyFlag := "--tls-verify=" + strconv.FormatBool(config.GetRegistryTLSVerify())
-	cmd = exec.CommandContext(ctx, "buildah", "commit", "--disable-compression", tlsVerifyFlag, "--format", "oci", "--digestfile", digestPath, newcontainer, "docker://"+registryImage)
-	if out, cerr := cmd.CombinedOutput(); cerr != nil {
-		log.Error().Err(cerr).Str("service", data.ServiceName).Str("registry_image", registryImage).Str("output", string(out)).Msg("Failed to commit image to registry")
-		return "", cerr
-	}
-
-	digest := ""
-	if rawDigest, rerr := os.ReadFile(digestPath); rerr == nil {
-		digest = strings.TrimSpace(string(rawDigest))
-	} else {
-		log.Warn().Err(rerr).Str("service", data.ServiceName).Msg("Failed to read committed image digest (non-fatal)")
-	}
-
-	log.Info().
-		Str("service", data.ServiceName).
-		Str("registry_image", registryImage).
-		Str("image_digest", digest).
-		Msg("Image pushed to registry successfully")
-
-	return digest, nil
+	return publishCheckpointStreamingOCI(ctx, snapshot, data)
 }
