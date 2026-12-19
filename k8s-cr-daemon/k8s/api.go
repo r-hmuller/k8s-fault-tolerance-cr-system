@@ -224,7 +224,11 @@ func getPods(ctx context.Context, namespace, labelSelector string) ([]v1.Pod, er
 
 func GenerateKubeletSnapshot(ctx context.Context, data KubeletSnapshot) (string, error) {
 	kubeletApi := os.Getenv("CR_DAEMON_KUBELET_API")
-	url := fmt.Sprintf("https://%s/checkpoint/%s/%s/%s", kubeletApi, data.Namespace, data.PodName, data.ContainerName)
+	ckptTimeout := strings.TrimSpace(os.Getenv("CR_DAEMON_CHECKPOINT_TIMEOUT"))
+	if ckptTimeout == "" {
+		ckptTimeout = "300"
+	}
+	url := fmt.Sprintf("https://%s/checkpoint/%s/%s/%s?timeout=%s", kubeletApi, data.Namespace, data.PodName, data.ContainerName, ckptTimeout)
 
 	log.Info().
 		Str("namespace", data.Namespace).
