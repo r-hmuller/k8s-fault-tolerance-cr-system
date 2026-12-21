@@ -17,7 +17,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-ROOT = Path(__file__).resolve().parent.parent
+_HERE = Path(__file__).resolve().parent
+ROOT = _HERE.parent if (_HERE.parent / "raw-data").is_dir() else _HERE.parent.parent
 RAW = ROOT / "raw-data"
 OUT = ROOT / "figures" / "single"
 OUT.mkdir(parents=True, exist_ok=True)
@@ -52,17 +53,17 @@ def save(fig, stem: str):
 
 
 def fig01_ablation_throughput():
-    fig, ax = plt.subplots(figsize=(6.0, 4.1))
-    labels = ["Baseline\n(buildah+gzip)", "Level 1\n(buildah in-place)", "Level 2\n(oci-streaming-go)"]
+    fig, ax = plt.subplots(figsize=(6.4, 4.2))
+    labels = ["Baseline\n(buildah, 11.2 GiB)", "Level 1\n(in-place, 3.08 GiB)", "Level 2\n(oci-stream, 3.08 GiB)"]
     vals = [15.5, 23.2, 79.0]
     colors = ["#8c8c8c", "#e69f00", "#0072b2"]
     bars = ax.bar(labels, vals, color=colors, width=0.52, edgecolor="black", linewidth=0.7)
-    for bar, v, sp in zip(bars, vals, ["1.0×", "1.5×", "5.1×"]):
+    for bar, v, sp in zip(bars, vals, ["1.0× base", "1.5× base", "3.4× L1 / 5.1× base"]):
         ax.text(bar.get_x() + bar.get_width() / 2, v + 2.2, f"{v:.1f} MiB/s\n({sp})",
-                ha="center", va="bottom", fontsize=9.0, fontweight="bold")
+                ha="center", va="bottom", fontsize=8.5, fontweight="bold")
     ax.set_ylabel("Effective Publish Throughput (MiB/s)")
-    ax.set_title("OCI Checkpoint Publish Throughput (3.08 GiB)")
-    ax.set_ylim(0, 102)
+    ax.set_title("OCI Checkpoint Publish Throughput (Buildah vs. OCI Stream)")
+    ax.set_ylim(0, 104)
     fig.tight_layout()
     save(fig, "01_ablation_throughput")
 
@@ -91,7 +92,7 @@ def fig03_all_scenarios_s1_s2_s3_s4():
     f30_s3 = load_json("res_optb-v2-f30-80_30pct_s2.json")["total_wall_sec"]
     f30_s4 = load_json("res_optb-v2-y778_s4_30pct_778s.json")["total_wall_sec"]
     f50_s3 = load_json("res_optb-v2-k8s_s2.json")["total_wall_sec"]
-    f50_s4 = load_json("res_optb-v2-y778_s3_50pct_778s.json")["total_wall_sec"]
+    f50_s4 = load_json("res_optb-v2-y778-50-imm.json")["total_wall_sec"]
     f80_s3 = load_json("res_optb-v2-f30-80_80pct_s2.json")["total_wall_sec"]
     f80_s4 = load_json("res_optb-v2-f30-80_80pct_s3.json")["total_wall_sec"]
 
@@ -127,7 +128,7 @@ def fig03_all_scenarios_s1_s2_s3_s4():
     ax.set_xticklabels([
         "No Failure\n(S1 vs. S2)",
         "Fail @ 30.5%\n(538s, 27 replayed)",
-        "Fail @ 50.9%\n(905s, 6 replayed)",
+        "Fail @ 50.9%\n(988s, during publish)",
         "Fail @ 80.3%\n(1433s, 32 replayed)",
     ])
     ax.set_ylabel("Total Wall-Clock Time (seconds)")
@@ -142,12 +143,12 @@ def fig04_post_failure_recovery():
     f30_s3 = load_json("res_optb-v2-f30-80_30pct_s2.json")["recovery_to_completion_sec"]
     f30_s4 = load_json("res_optb-v2-y778_s4_30pct_778s.json")["post_failure_to_100pct_sec"]
     f50_s3 = load_json("res_optb-v2-k8s_s2.json")["recovery_to_completion_sec"]
-    f50_s4 = load_json("res_optb-v2-y778_s3_50pct_778s.json")["post_failure_to_100pct_sec"]
+    f50_s4 = load_json("res_optb-v2-y778-50-imm.json")["post_failure_to_100pct_sec"]
     f80_s3 = load_json("res_optb-v2-f30-80_80pct_s2.json")["recovery_to_completion_sec"]
     f80_s4 = load_json("res_optb-v2-f30-80_80pct_s3.json")["post_failure_to_100pct_sec"]
 
     fig, ax = plt.subplots(figsize=(6.4, 4.2))
-    labels = ["Fail @ 30.5%\n(pre-Gen1, 27 replayed)", "Fail @ 50.9%\n(6 replayed)", "Fail @ 80.3%\n(32 replayed)"]
+    labels = ["Fail @ 30.5%\n(pre-Gen1, 27 replayed)", "Fail @ 50.9%\n(during publish, 45 replayed)", "Fail @ 80.3%\n(32 replayed)"]
     s3 = [f30_s3, f50_s3, f80_s3]
     s4 = [f30_s4, f50_s4, f80_s4]
     x = np.arange(len(labels))
@@ -186,7 +187,7 @@ def fig05_failure_free_breakdown():
     w = 0.46
     ax.bar(x[0], t_base, w, color="#56b4e9", edgecolor="black", linewidth=0.6, label="Base Compute (FAISS HNSW)")
     ax.bar(x[1], t_base, w, color="#56b4e9", edgecolor="black", linewidth=0.6)
-    ax.bar(x[1], t_proxy, w, bottom=t_base, color="#009e73", edgecolor="black", linewidth=0.6, label=f"Proxy + Async OCI (+{t_proxy:.1f}s / +1.8%)")
+    ax.bar(x[1], t_proxy, w, bottom=t_base, color="#009e73", edgecolor="black", linewidth=0.6, label=f"Residual: Proxy + Async OCI + Var. (+{t_proxy:.1f}s / +1.8%)")
     ax.bar(x[1], t_f1, w, bottom=t_base + t_proxy, color="#e69f00", edgecolor="black", linewidth=0.6, label=f"CRIU Freeze Gen 1 (17.4 GB: {t_f1:.1f}s)")
     ax.bar(x[1], t_f2, w, bottom=t_base + t_proxy + t_f1, color="#d55e00", edgecolor="black", linewidth=0.6, label=f"CRIU Freeze Gen 2 (32.9 GB: {t_f2:.1f}s)")
 
@@ -290,7 +291,7 @@ def fig09_breakeven_3regimes():
     regimes = ["Light\n768d, M=16, efC=16\n(26.7 GiB)", "Option A\n768d, M=32, efC=64\n(28.2 GiB)", "Option B\n1024d, M=32, efC=64\n(36.6 GiB)"]
     s1 = [594.82, opta_s1, optb_s1]
     s3 = [888.58, opta_s3, optb_s3]
-    s4 = [946.27, opta_s4, optb_s4]
+    s4 = [1096.22, opta_s4, optb_s4]
 
     fig, ax = plt.subplots(figsize=(7.2, 4.4))
     x = np.arange(len(regimes))

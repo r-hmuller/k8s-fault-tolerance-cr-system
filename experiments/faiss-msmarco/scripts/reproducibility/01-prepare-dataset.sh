@@ -5,7 +5,7 @@
 #   bash 01-prepare-dataset.sh e5-large   # 1024d (33.7 GiB raw float32)
 set -euo pipefail
 
-MODEL="${1:-e5-base}"
+MODEL="${1:-e5-large}"
 DATA_DIR="${DATA_DIR:-/mnt/nvme/datasets}"
 mkdir -p "${DATA_DIR}"
 

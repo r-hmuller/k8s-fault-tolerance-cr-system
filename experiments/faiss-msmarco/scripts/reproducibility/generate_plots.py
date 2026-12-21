@@ -14,9 +14,10 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-ROOT = Path(__file__).resolve().parent.parent
+_HERE = Path(__file__).resolve().parent
+ROOT = _HERE.parent if (_HERE.parent / "raw-data").is_dir() else _HERE.parent.parent
 RAW = ROOT / "raw-data"
-FIG = ROOT / "figures"
+FIG = ROOT / "figures" / "combined" if (ROOT / "figures" / "combined").is_dir() else ROOT / "figures"
 FIG.mkdir(parents=True, exist_ok=True)
 
 plt.rcParams.update({
@@ -56,18 +57,18 @@ def plot_fig1_ablation():
 
     # Left panel: Publish time & effective throughput on 3.08 GiB (1M) & 10+ GiB (8.84M)
     labels = [
-        "Manual Baseline\n(buildah copy+gzip)",
-        "Level 1 Branch\n(buildah in-place)",
-        "Level 2 Branch\n(oci-streaming-go)",
+        "Baseline\n(buildah, 11.2 GiB)",
+        "Level 1\n(in-place, 3.08 GiB)",
+        "Level 2\n(oci-stream, 3.08 GiB)",
     ]
-    throughputs_1m = [15.5, 23.2, 79.0]  # MiB/s on 3.08 GiB (manual 15.5, lvl1 23.2, lvl2 79.0)
+    throughputs_1m = [15.5, 23.2, 79.0]
     colors = ["#8c8c8c", "#e69f00", "#0072b2"]
 
     bars = ax1.bar(labels, throughputs_1m, color=colors, width=0.55, edgecolor="black", linewidth=0.7)
     ax1.set_ylabel("Effective Publish Throughput (MiB/s)")
-    ax1.set_title("(a) OCI Checkpoint Publish Throughput (3.08 GiB)")
-    ax1.set_ylim(0, 102)
-    for bar, val, speedup in zip(bars, throughputs_1m, ["1.0×", "1.5×", "5.1×"]):
+    ax1.set_title("(a) OCI Checkpoint Publish Throughput")
+    ax1.set_ylim(0, 104)
+    for bar, val, speedup in zip(bars, throughputs_1m, ["1.0× base", "1.5× base", "3.4× L1 / 5.1× base"]):
         ax1.text(
             bar.get_x() + bar.get_width() / 2,
             val + 2.2,
@@ -129,23 +130,23 @@ def plot_fig2_breakeven():
 
     s1_tot = [594.82, opta_s1["total_wall_sec"], optb_s1["total_wall_sec"]]
     s2_tot = [888.58, opta_s2["total_wall_sec"], optb_s2["total_wall_sec"]]
-    s4_tot = [946.27, opta_s4["total_wall_sec"], optb_s4["total_wall_sec"]]
+    s4_tot = [1096.22, opta_s4["total_wall_sec"], optb_s4["total_wall_sec"]]
 
-    s2_post = [594.82, opta_s2["recovery_to_completion_sec"], optb_s2["recovery_to_completion_sec"]]
-    s4_post = [569.50, opta_s4["post_failure_to_100pct_sec"], optb_s4["post_failure_to_100pct_sec"]]
+    s2_post = [597.47, opta_s2["recovery_to_completion_sec"], optb_s2["recovery_to_completion_sec"]]
+    s4_post = [706.74, opta_s4["post_failure_to_100pct_sec"], optb_s4["post_failure_to_100pct_sec"]]
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.2, 4.7))
     x = np.arange(len(regimes))
     w = 0.25
 
     b1 = ax1.bar(x - w, s1_tot, w, label="S1: No Failure (Baseline)", color="#56b4e9", edgecolor="black", linewidth=0.6)
-    b2 = ax1.bar(x, s2_tot, w, label="S2: Fail 50.9%, No C/R", color="#d55e00", edgecolor="black", linewidth=0.6)
-    b3 = ax1.bar(x + w, s4_tot, w, label="S3: Fail 50.9%, Ours (OCI Stream)", color="#009e73", edgecolor="black", linewidth=0.6)
+    b2 = ax1.bar(x, s2_tot, w, label="S3: Fail 50.9%, No C/R", color="#d55e00", edgecolor="black", linewidth=0.6)
+    b3 = ax1.bar(x + w, s4_tot, w, label="S4: Fail 50.9%, Ours (OCI Stream)", color="#009e73", edgecolor="black", linewidth=0.6)
 
     ax1.set_xticks(x)
     ax1.set_xticklabels(regimes)
     ax1.set_ylabel("Total Wall-Clock Time (seconds)")
-    ax1.set_title("(a) End-to-End Execution Time (S1 vs. S2 vs. S3)")
+    ax1.set_title("(a) End-to-End Execution Time (S1 vs. S3 vs. S4)")
     ax1.set_ylim(0, 3250)
     ax1.legend(loc="upper left")
 
@@ -336,13 +337,13 @@ def plot_fig5_failpoint_sweep():
     f30_s2 = load_json("res_optb-v2-f30-80_30pct_s2.json")
     f30_s3 = load_json("res_optb-v2-y778_s4_30pct_778s.json")
     f50_s2 = load_json("res_optb-v2-k8s_s2.json")
-    f50_s3 = load_json("res_optb-v2-y778_s3_50pct_778s.json")
+    f50_s3 = load_json("res_optb-v2-y778-50-imm.json")
     f80_s2 = load_json("res_optb-v2-f30-80_80pct_s2.json")
     f80_s3 = load_json("res_optb-v2-f30-80_80pct_s3.json")
 
     labels = [
         "30.5% Fail (538s)\n(pre-Gen1, 27 replayed)",
-        "50.9% Fail (905s)\n(6 batches replayed)",
+        "50.9% Fail (988s)\n(during publish, 45 replayed)",
         "80.3% Fail (1433s)\n(32 batches replayed)",
     ]
 
@@ -356,8 +357,8 @@ def plot_fig5_failpoint_sweep():
     x = np.arange(len(labels))
     w = 0.32
 
-    ax1.bar(x - w / 2, s2_tot, w, label="S2: Fail, No C/R (Restart)", color="#d55e00", edgecolor="black", linewidth=0.6)
-    ax1.bar(x + w / 2, s3_tot, w, label="S3: Fail, Ours (I=778s, K8sPodDetector)", color="#009e73", edgecolor="black", linewidth=0.6)
+    ax1.bar(x - w / 2, s2_tot, w, label="S3: Fail, No C/R (Restart)", color="#d55e00", edgecolor="black", linewidth=0.6)
+    ax1.bar(x + w / 2, s3_tot, w, label="S4: Fail, Ours (I=778s, K8sPodDetector)", color="#009e73", edgecolor="black", linewidth=0.6)
     ax1.axhline(s1_v2, color="#0072b2", linestyle="--", linewidth=1.7, label=f"S1: No Failure Baseline ({s1_v2:.0f}s)")
 
     for i in range(len(labels)):
@@ -374,8 +375,8 @@ def plot_fig5_failpoint_sweep():
     ax1.set_ylim(0, 3750)
     ax1.legend(loc="upper left", fontsize=8.4)
 
-    ax2.bar(x - w / 2, s2_post, w, label="S2: Restart from Scratch", color="#d55e00", edgecolor="black", linewidth=0.6)
-    ax2.bar(x + w / 2, s3_post, w, label="S3: Ours (Restore + Replay)", color="#009e73", edgecolor="black", linewidth=0.6)
+    ax2.bar(x - w / 2, s2_post, w, label="S3: Restart from Scratch", color="#d55e00", edgecolor="black", linewidth=0.6)
+    ax2.bar(x + w / 2, s3_post, w, label="S4: Ours (Restore + Replay)", color="#009e73", edgecolor="black", linewidth=0.6)
 
     for i in range(len(labels)):
         pct = (s3_post[i] - s2_post[i]) / s2_post[i] * 100.0
@@ -416,7 +417,7 @@ def plot_fig6_failure_free_overhead():
     w = 0.48
     ax1.bar(x[0], t_base, w, color="#56b4e9", edgecolor="black", linewidth=0.6, label="Base Compute (FAISS HNSW)")
     ax1.bar(x[1], t_base, w, color="#56b4e9", edgecolor="black", linewidth=0.6)
-    ax1.bar(x[1], t_proxy, w, bottom=t_base, color="#009e73", edgecolor="black", linewidth=0.6, label=f"Proxy + Async OCI Stream (+{t_proxy:.1f}s / +1.8%)")
+    ax1.bar(x[1], t_proxy, w, bottom=t_base, color="#009e73", edgecolor="black", linewidth=0.6, label=f"Residual: Proxy + Async OCI + Var. (+{t_proxy:.1f}s / +1.8%)")
     ax1.bar(x[1], t_f1, w, bottom=t_base + t_proxy, color="#e69f00", edgecolor="black", linewidth=0.6, label=f"CRIU Freeze Gen 1 (17.4 GB: {t_f1:.1f}s)")
     ax1.bar(x[1], t_f2, w, bottom=t_base + t_proxy + t_f1, color="#d55e00", edgecolor="black", linewidth=0.6, label=f"CRIU Freeze Gen 2 (32.9 GB: {t_f2:.1f}s)")
 
@@ -424,7 +425,7 @@ def plot_fig6_failure_free_overhead():
     ax1.text(x[1], t_ffo + 35, f"{t_ffo:.0f}s\n(+16.4% total)", ha="center", va="bottom", fontsize=9.2, fontweight="bold", color="#a63603")
 
     ax1.set_xticks(x)
-    ax1.set_xticklabels(["S1: Direct\n(No C/R)", "S1-CR: Interceptor\n+ I=778s (No Failure)"])
+    ax1.set_xticklabels(["S1: Direct\n(No C/R)", "S2: With C/R\n(I=778s, No Failure)"])
     ax1.set_ylabel("Total Wall-Clock Time (seconds)")
     ax1.set_title("(a) Failure-Free Time Breakdown (50.3 GB streamed)")
     ax1.set_xlim(-0.55, 1.55)
@@ -439,7 +440,7 @@ def plot_fig6_failure_free_overhead():
     xm = np.arange(len(metrics))
     w2 = 0.32
     ax2.bar(xm - w2 / 2, s1_lat, w2, label="S1: Direct (No C/R)", color="#56b4e9", edgecolor="black", linewidth=0.6)
-    ax2.bar(xm + w2 / 2, ffo_lat, w2, label="S1-CR: Interceptor + Async OCI", color="#009e73", edgecolor="black", linewidth=0.6)
+    ax2.bar(xm + w2 / 2, ffo_lat, w2, label="S2: With C/R (Async OCI)", color="#009e73", edgecolor="black", linewidth=0.6)
 
     for i in range(len(metrics)):
         pct = (ffo_lat[i] - s1_lat[i]) / s1_lat[i] * 100.0

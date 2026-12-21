@@ -14,4 +14,5 @@ fi
 export MPLCONFIGDIR="${SCRIPT_DIR}/.mplconfig"
 mkdir -p "${MPLCONFIGDIR}"
 "${VENV_DIR}/bin/python" "${SCRIPT_DIR}/generate_plots.py"
-ls -lh "${SCRIPT_DIR}/../figures/"
+"${VENV_DIR}/bin/python" "${SCRIPT_DIR}/generate_single_plots.py"
+ls -lh "${SCRIPT_DIR}/../figures/" "${SCRIPT_DIR}/../figures/single/" 2>/dev/null || true
