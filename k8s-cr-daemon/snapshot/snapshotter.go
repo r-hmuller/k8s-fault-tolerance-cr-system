@@ -3,6 +3,7 @@ package snapshot
 import (
 	"context"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,25 +18,27 @@ import (
 )
 
 type snapshotOps struct {
-	getPod            func(ctx context.Context, req entity.SnapshotRequest) (k8s.KubeletSnapshot, error)
-	createDump        func(ctx context.Context, data k8s.KubeletSnapshot) (string, error)
-	statFileSize      func(path string) int64
-	publishOCI        func(ctx context.Context, snapshotPath string, data k8s.KubeletSnapshot) (string, error)
-	removeFile        func(path string)
-	shouldSendReply   func() bool
-	sendDumpFrozen    func(ctx context.Context, req entity.SnapshotRequest, status string, freezeDurationMs int64)
-	sendCompleteReply func(ctx context.Context, req entity.SnapshotRequest, status string, imageDigest string, artifactSizeBytes int64, publishDurationMs int64)
+	getPod             func(ctx context.Context, req entity.SnapshotRequest) (k8s.KubeletSnapshot, error)
+	createDump         func(ctx context.Context, data k8s.KubeletSnapshot) (string, error)
+	statFileSize       func(path string) int64
+	publishOCI         func(ctx context.Context, snapshotPath string, data k8s.KubeletSnapshot) (string, error)
+	publishOCIWithSize func(ctx context.Context, snapshotPath string, data k8s.KubeletSnapshot) (string, int64, error)
+	removeFile         func(path string)
+	shouldSendReply    func() bool
+	sendDumpFrozen     func(ctx context.Context, req entity.SnapshotRequest, status string, freezeDurationMs int64)
+	sendCompleteReply  func(ctx context.Context, req entity.SnapshotRequest, status string, imageDigest string, artifactSizeBytes int64, publishDurationMs int64)
 }
 
 var defaultOps = snapshotOps{
-	getPod:            k8s.GetPodByName,
-	createDump:        k8s.GenerateKubeletSnapshot,
-	statFileSize:      getCheckpointFileSize,
-	publishOCI:        k8s.GenerateOCIImageFromSnapshotFile,
-	removeFile:        removeCheckpointFile,
-	shouldSendReply:   config.SendReplyMessage,
-	sendDumpFrozen:    sendDumpFrozenMessage,
-	sendCompleteReply: sendCompleteMessage,
+	getPod:             k8s.GetPodByName,
+	createDump:         k8s.GenerateKubeletSnapshot,
+	statFileSize:       getCheckpointFileSize,
+	publishOCI:         k8s.GenerateOCIImageFromSnapshotFile,
+	publishOCIWithSize: k8s.GenerateOCIImageFromSnapshotFileWithSize,
+	removeFile:         removeCheckpointFile,
+	shouldSendReply:    config.SendReplyMessage,
+	sendDumpFrozen:     sendDumpFrozenMessage,
+	sendCompleteReply:  sendCompleteMessage,
 }
 
 var (
@@ -143,7 +146,16 @@ func executeSnapshotWithOps(ctx context.Context, snapshotRequest entity.Snapshot
 	}
 
 	publishStart := time.Now()
-	digest, err := ops.publishOCI(ctx, snapshotFilePath, kubeletSnapshot)
+	var digest string
+	var publishedBytes int64
+	if ops.publishOCIWithSize != nil {
+		digest, publishedBytes, err = ops.publishOCIWithSize(ctx, snapshotFilePath, kubeletSnapshot)
+	} else {
+		digest, err = ops.publishOCI(ctx, snapshotFilePath, kubeletSnapshot)
+	}
+	if publishedBytes > 0 {
+		artifactSizeBytes = publishedBytes
+	}
 	publishDurationMs := time.Since(publishStart).Milliseconds()
 	if err != nil {
 		log.Error().Err(err).
@@ -185,6 +197,18 @@ func executeSnapshotWithOps(ctx context.Context, snapshotRequest entity.Snapshot
 }
 
 func getCheckpointFileSize(path string) int64 {
+	if k8s.IsRuncChainPath(path) {
+		dir := strings.TrimPrefix(path, "runc-chain:")
+		var total int64
+		if entries, err := os.ReadDir(dir); err == nil {
+			for _, e := range entries {
+				if fi, err := e.Info(); err == nil && fi.Mode().IsRegular() {
+					total += fi.Size()
+				}
+			}
+		}
+		return total
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		return 0
@@ -193,6 +217,15 @@ func getCheckpointFileSize(path string) int64 {
 }
 
 func removeCheckpointFile(path string) {
+	if k8s.IsRuncChainPath(path) {
+		// Retain incremental chain directories on NVMe so the next checkpoint
+		// generation can reference --parent-path; stale container chains are
+		// purged automatically when a new ContainerID starts.
+		log.Info().
+			Str("snapshot_dir", path).
+			Msg("Retaining incremental runc chain directory for next generation")
+		return
+	}
 	if err := os.Remove(path); err != nil {
 		log.Warn().Err(err).
 			Str("snapshot_file", path).

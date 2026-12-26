@@ -117,3 +117,86 @@ func sanitizeImageSegment(s string) string {
 	}
 	return strings.Trim(b.String(), "-.")
 }
+
+func GetCheckpointMode() string {
+	mode := strings.ToLower(strings.TrimSpace(os.Getenv("CR_DAEMON_CHECKPOINT_MODE")))
+	if mode == "" {
+		return "kubelet"
+	}
+	return mode
+}
+
+func GetRuncBinary() string {
+	bin := strings.TrimSpace(os.Getenv("CR_DAEMON_RUNC_BINARY"))
+	if bin == "" {
+		return "/usr/libexec/crio/runc"
+	}
+	return bin
+}
+
+func GetRuncRoot() string {
+	root := strings.TrimSpace(os.Getenv("CR_DAEMON_RUNC_ROOT"))
+	if root == "" {
+		return "/run/runc"
+	}
+	return root
+}
+
+func GetRuncCheckpointBaseDir() string {
+	dir := strings.TrimSpace(os.Getenv("CR_DAEMON_RUNC_CHECKPOINT_DIR"))
+	if dir == "" {
+		return "/mnt/nvme/checkpoints"
+	}
+	return dir
+}
+
+func GetPreDumpIntervalSec() int {
+	v, err := strconv.Atoi(strings.TrimSpace(os.Getenv("CR_DAEMON_PREDUMP_INTERVAL_SEC")))
+	if err != nil || v < 0 {
+		return 0
+	}
+	return v
+}
+
+func GetPreDumpWarmupSec() int {
+	v, err := strconv.Atoi(strings.TrimSpace(os.Getenv("CR_DAEMON_PREDUMP_WARMUP_SEC")))
+	if err != nil || v <= 0 {
+		return 25
+	}
+	return v
+}
+
+func GetPreDumpNamespace() string {
+	ns := strings.TrimSpace(os.Getenv("CR_DAEMON_PREDUMP_NAMESPACE"))
+	if ns == "" {
+		return "default"
+	}
+	return ns
+}
+
+func GetPreDumpService() string {
+	return strings.TrimSpace(os.Getenv("CR_DAEMON_PREDUMP_SERVICE"))
+}
+
+// GetMaxRuncChainBytes returns the maximum total disk footprint (bytes) allowed
+// for a container's incremental runc pre-dump/dump chain before rotating after
+// publish. Default: 24 GiB (retains 17.8 GiB static LLM chains without rotation
+// while bounding growing workloads like FAISS).
+func GetMaxRuncChainBytes() int64 {
+	v, err := strconv.ParseInt(strings.TrimSpace(os.Getenv("CR_DAEMON_MAX_CHAIN_BYTES")), 10, 64)
+	if err != nil || v <= 0 {
+		return 24 << 30
+	}
+	return v
+}
+
+// GetMaxRuncChainWasteBytes returns the maximum superseded-page space
+// amplification (totalChainBytes - flattenedLeafBytes) allowed across a
+// multi-layer runc chain before rotating after publish. Default: 2 GiB.
+func GetMaxRuncChainWasteBytes() int64 {
+	v, err := strconv.ParseInt(strings.TrimSpace(os.Getenv("CR_DAEMON_MAX_CHAIN_WASTE_BYTES")), 10, 64)
+	if err != nil || v <= 0 {
+		return 2 << 30
+	}
+	return v
+}

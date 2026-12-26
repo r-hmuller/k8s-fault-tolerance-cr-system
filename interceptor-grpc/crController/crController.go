@@ -2,6 +2,7 @@ package crController
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"net/http"
 	"sync"
@@ -22,7 +23,26 @@ var IsDoingSnapshot atomic.Bool
 var IsPublishingSnapshot atomic.Bool
 var IsRestoringSnapshot atomic.Bool
 var IsContainerUnavailable atomic.Bool
-var InFlightRequests sync.WaitGroup
+// inFlightTracker delegates legacy WaitGroup-style Add/Done/Wait calls to
+// TrafficGate so WaitForInFlight never triggers sync.WaitGroup's Add/Wait reuse
+// panic after a drain timeout.
+type inFlightTracker struct{}
+
+func (inFlightTracker) Add(delta int) {
+	for i := 0; i < delta; i++ {
+		TrafficGate.AcquireUnconditional()
+	}
+}
+
+func (inFlightTracker) Done() {
+	TrafficGate.Release()
+}
+
+func (inFlightTracker) Wait() {
+	TrafficGate.WaitDrained(0)
+}
+
+var InFlightRequests inFlightTracker
 
 // TrafficGate coordinates event-driven traffic admission and race-free
 // in-flight draining across snapshot and recovery cycles.
@@ -42,7 +62,19 @@ func CloseForSnapshot() {
 
 // SetContainerUnavailable updates IsContainerUnavailable under the gate lock
 // and wakes any goroutines waiting for the gate to reopen.
+// When transitioning to unavailable=true after at least one committed snapshot,
+// it locks in a restore reservation so late async Reply callbacks cannot advance
+// the replay cut. When transitioning back to unavailable=false (e.g., initial
+// startup probe recovery or after stateRegressionRecovery), any lingering
+// reservation is cleared so subsequent snapshots commit normally.
 func SetContainerUnavailable(unavailable bool) {
+	if unavailable {
+		if GetLatestSnapshotDigest() != "" || config.GetSnapshotWatermark() > 0 {
+			ensureRestoreReservationLocked(false)
+		}
+	} else {
+		clearRestoreReservationLocked()
+	}
 	TrafficGate.Mutate(func() {
 		IsContainerUnavailable.Store(unavailable)
 	})
@@ -60,9 +92,7 @@ func TryAcquireInFlight() (func(), bool) {
 	if !TrafficGate.TryAcquire() {
 		return nil, false
 	}
-	InFlightRequests.Add(1)
 	return func() {
-		InFlightRequests.Done()
 		TrafficGate.Release()
 	}, true
 }
@@ -71,9 +101,7 @@ func TryAcquireInFlight() (func(), bool) {
 // in-flight so snapshot/recovery draining waits for it to complete.
 func AcquireInFlightForQueue() func() {
 	TrafficGate.AcquireUnconditional()
-	InFlightRequests.Add(1)
 	return func() {
-		InFlightRequests.Done()
 		TrafficGate.Release()
 	}
 }
@@ -81,6 +109,124 @@ func AcquireInFlightForQueue() func() {
 var activeSnapshotGen atomic.Uint64
 var canaryHookRanForCurrent atomic.Bool
 var latestSnapshotDigest atomic.Value // stores string
+
+// RestoreReservation pins an immutable checkpoint (digest, watermark, generation)
+// chosen at the start of recovery so that an in-flight async Reply from a newer
+// pre-crash snapshot can never advance the replay cut or trigger buffer GC.
+type RestoreReservation struct {
+	Active       bool   `json:"active"`
+	RestoreID    uint64 `json:"restore_id"`
+	ImageDigest  string `json:"image_digest"`
+	Watermark    uint64 `json:"watermark"`
+	Generation   uint64 `json:"generation"`
+	UseBaseImage bool   `json:"use_base_image"`
+}
+
+var (
+	restoreMu          sync.Mutex
+	restoreSeq         uint64
+	activeRestore      RestoreReservation
+	latestCommittedGen uint64
+	fencedMaxGen       uint64
+	digestToWatermark  = make(map[string]uint64)
+)
+
+func ensureRestoreReservationLocked(raiseFence bool) RestoreReservation {
+	restoreMu.Lock()
+	defer restoreMu.Unlock()
+	if raiseFence {
+		if curGen := activeSnapshotGen.Load(); curGen > fencedMaxGen {
+			fencedMaxGen = curGen
+		}
+	}
+	if activeRestore.Active {
+		return activeRestore
+	}
+	restoreSeq++
+	digest := GetLatestSnapshotDigest()
+	wm := config.GetSnapshotWatermark()
+	if digest != "" {
+		if mapped, ok := digestToWatermark[digest]; ok {
+			wm = mapped
+		}
+	}
+	activeRestore = RestoreReservation{
+		Active:       true,
+		RestoreID:    restoreSeq,
+		ImageDigest:  digest,
+		Watermark:    wm,
+		Generation:   latestCommittedGen,
+		UseBaseImage: digest == "" || wm == 0,
+	}
+	config.SetBufferGCBlocked(true)
+	return activeRestore
+}
+
+func clearRestoreReservationLocked() {
+	restoreMu.Lock()
+	defer restoreMu.Unlock()
+	if activeRestore.Active {
+		activeRestore = RestoreReservation{}
+		config.SetBufferGCBlocked(false)
+	}
+}
+
+// BeginRestore atomically reserves the currently committed immutable checkpoint
+// digest and watermark, closes traffic admission, blocks buffer GC, and returns
+// the reservation to the orchestrator before the replacement Pod is created.
+// Note: we set CanaryVerdictPending + IsContainerUnavailable (NOT IsRestoringSnapshot)
+// so that heartbeat's K8sPodDetector loop stays active to observe the replacement Pod UID,
+// execute ReplayBufferedRequests() with the pinned cut, and then reopen traffic.
+func BeginRestore() RestoreReservation {
+	res := ensureRestoreReservationLocked(true)
+	CanaryVerdictPending.Store(true)
+	TrafficGate.Mutate(func() {
+		IsContainerUnavailable.Store(true)
+	})
+	DrainConnections()
+	log.Info().
+		Uint64("restore_id", res.RestoreID).
+		Str("image_digest", res.ImageDigest).
+		Uint64("watermark", res.Watermark).
+		Uint64("generation", res.Generation).
+		Bool("use_base_image", res.UseBaseImage).
+		Msg("BeginRestore: pinned immutable checkpoint reservation and fenced late Reply callbacks")
+	return res
+}
+
+// ResetRestoreStateForTest clears restore reservation and fencing state between unit tests.
+func ResetRestoreStateForTest() {
+	restoreMu.Lock()
+	defer restoreMu.Unlock()
+	restoreSeq = 0
+	activeRestore = RestoreReservation{}
+	latestCommittedGen = 0
+	fencedMaxGen = 0
+	digestToWatermark = make(map[string]uint64)
+	latestSnapshotDigest.Store("")
+	activeSnapshotGen.Store(0)
+	CanaryVerdictPending.Store(false)
+	IsRestoringSnapshot.Store(false)
+	IsContainerUnavailable.Store(false)
+	IsDoingSnapshot.Store(false)
+	IsPublishingSnapshot.Store(false)
+	config.SetBufferGCBlocked(false)
+}
+
+// GetActiveRestoreReservation returns the active restore reservation, if any.
+func GetActiveRestoreReservation() RestoreReservation {
+	restoreMu.Lock()
+	defer restoreMu.Unlock()
+	return activeRestore
+}
+
+// BeginRestoreHandler exposes BeginRestore over HTTP (POST /_internal/begin_restore)
+// so external recovery orchestrators obtain an immutable @sha256 digest before pull.
+func BeginRestoreHandler(w http.ResponseWriter, _ *http.Request) {
+	res := BeginRestore()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(res)
+}
 
 // BeginSnapshot marks the start of a new 2-phase snapshot cycle (freeze + publish)
 // identified by generation gen.
@@ -242,14 +388,41 @@ func ReplayBufferedRequests() int {
 		log.Warn().Msg("Reprocess callback not registered")
 		return 0
 	}
-	// Take, não Get+Remove: tira as entradas do buffer atomicamente, então dois
-	// replays concorrentes (gRPC + heartbeat) nunca enfileiram a mesma request
-	// duas vezes e não há um Lock exclusivo por entrada.
-	reprocessableRequests := config.TakeReprocessableRequests()
+	restoreMu.Lock()
+	cut := config.GetSnapshotWatermark()
+	hasRes := activeRestore.Active
+	resID := activeRestore.RestoreID
+	resDigest := activeRestore.ImageDigest
+	if hasRes {
+		cut = activeRestore.Watermark
+	}
+	restoreMu.Unlock()
+
+	// Take, não Get+Remove: tira as entradas do buffer atomicamente usando o
+	// corte reservado para o digest efetivamente restaurado.
+	reprocessableRequests := config.TakeReprocessableRequestsSince(cut)
 	for _, bufferedReq := range reprocessableRequests {
 		reprocessCallback(bufferedReq.Data)
 	}
 	Metrics.ReplayedRequests.Add(uint64(len(reprocessableRequests)))
+
+	restoreMu.Lock()
+	if curGen := activeSnapshotGen.Load(); curGen > fencedMaxGen {
+		fencedMaxGen = curGen
+	}
+	if activeRestore.Active && (!hasRes || activeRestore.RestoreID == resID) {
+		activeRestore = RestoreReservation{}
+		config.SetBufferGCBlocked(false)
+	}
+	restoreMu.Unlock()
+
+	log.Info().
+		Bool("had_reservation", hasRes).
+		Uint64("restore_id", resID).
+		Str("restored_digest", resDigest).
+		Uint64("replay_cut_watermark", cut).
+		Int("replayed_count", len(reprocessableRequests)).
+		Msg("ReplayBufferedRequests completed using pinned restore cut")
 	return len(reprocessableRequests)
 }
 
@@ -318,13 +491,40 @@ func (s *server) Reply(_ context.Context, replySnapshot *snapshotpb.ReplySnapsho
 	// "failed", marcá-las como Snapshoted faria o ClearRequestsMap descartá-las,
 	// e um restore posterior (de um checkpoint mais antigo) as perderia sem replay.
 	if replySnapshot.SnapshotStatus == "completed" || replySnapshot.SnapshotStatus == "published" {
+		// Serializa com BeginRestore / SetContainerUnavailable(true): se uma
+		// restauração já está em curso ou o backend já caiu, esta publicação
+		// pertence à encarnação anterior e NÃO pode avançar o watermark nem
+		// sobrescrever o digest reservado para o replay.
+		restoreMu.Lock()
+		preCrashGen := replySnapshot.SnapshotGeneration != 0 && replySnapshot.SnapshotGeneration <= fencedMaxGen
+		fenced := preCrashGen || activeRestore.Active || IsContainerUnavailable.Load() || IsRestoringSnapshot.Load()
+		if fenced {
+			resID := activeRestore.RestoreID
+			resWM := activeRestore.Watermark
+			fGen := fencedMaxGen
+			restoreMu.Unlock()
+			Metrics.StaleSnapshotCallbacks.Add(1)
+			log.Warn().
+				Uint64("generation", replySnapshot.SnapshotGeneration).
+				Uint64("fenced_max_gen", fGen).
+				Uint64("late_watermark", replySnapshot.LatestRequest).
+				Str("late_digest", replySnapshot.ImageDigest).
+				Uint64("restore_id", resID).
+				Uint64("pinned_watermark", resWM).
+				Msg("Fenced late Reply from pre-crash/active-restore cycle: preserving pinned restore cut")
+			ReleaseSnapshotCycle()
+			return &snapshotpb.AckResponse{Response: true, Error: ""}, nil
+		}
+
 		// No fluxo em 2 fases o hook já rodou em DumpFrozen; para compatibilidade
 		// com chamadas legadas de 1 fase (sem DumpFrozen prévio), roda aqui antes
 		// de liberar o tráfego.
 		runCanaryHookOnce()
 		if replySnapshot.ImageDigest != "" {
 			latestSnapshotDigest.Store(replySnapshot.ImageDigest)
+			digestToWatermark[replySnapshot.ImageDigest] = replySnapshot.LatestRequest
 		}
+		latestCommittedGen = replySnapshot.SnapshotGeneration
 		if replySnapshot.ArtifactSizeBytes > 0 {
 			Metrics.LastArtifactSizeBytes.Store(replySnapshot.ArtifactSizeBytes)
 		}
@@ -333,6 +533,7 @@ func (s *server) Reply(_ context.Context, replySnapshot *snapshotpb.ReplySnapsho
 		}
 		config.UpdateRequestsToSnapshoted(replySnapshot.LatestRequest)
 		Metrics.SnapshotsCompleted.Add(1)
+		restoreMu.Unlock()
 	} else {
 		Metrics.SnapshotsFailed.Add(1)
 		log.Warn().

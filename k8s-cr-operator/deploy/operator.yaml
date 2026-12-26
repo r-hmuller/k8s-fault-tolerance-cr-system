@@ -1,0 +1,69 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: k8s-cr-operator
+  namespace: default
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: k8s-cr-operator
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch", "create", "delete", "patch", "update"]
+- apiGroups: ["cr.ufsc.br"]
+  resources: ["checkpointworkloads", "checkpointworkloads/status"]
+  verbs: ["get", "list", "watch", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: k8s-cr-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: k8s-cr-operator
+subjects:
+- kind: ServiceAccount
+  name: k8s-cr-operator
+  namespace: default
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: k8s-cr-operator
+  namespace: default
+  labels:
+    app: k8s-cr-operator
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: k8s-cr-operator
+  template:
+    metadata:
+      labels:
+        app: k8s-cr-operator
+    spec:
+      serviceAccountName: k8s-cr-operator
+      nodeName: cp.hmuller-331861.scalablesmr-pg0.utah.cloudlab.us
+      containers:
+      - name: operator
+        image: 10.10.1.20:5000/k8s-cr-operator:v1
+        imagePullPolicy: Always
+        ports:
+        - containerPort: 8081
+          name: health
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 8081
+          initialDelaySeconds: 2
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: 8081
+          initialDelaySeconds: 1
+          periodSeconds: 5

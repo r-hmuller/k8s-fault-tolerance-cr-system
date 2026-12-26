@@ -112,9 +112,40 @@ func TestWaitForInFlight(t *testing.T) {
 	released := make(chan bool, 1)
 	go func() { released <- WaitForInFlight(3 * time.Second) }()
 	time.Sleep(50 * time.Millisecond)
-	InFlightRequests.Done() // also releases the goroutine left by the timed-out call
+	InFlightRequests.Done()
 	if !<-released {
 		t.Fatal("WaitForInFlight did not return true once the request finished")
+	}
+}
+
+func TestWaitForInFlight_TimeoutThenConcurrentReuseNoPanic(t *testing.T) {
+	// Reproduce the exact production sequence that previously caused
+	// "panic: sync: WaitGroup is reused before previous Wait has returned":
+	// 1. A request is in-flight when WaitForInFlight times out.
+	// 2. Traffic reopens and new requests acquire/release concurrently while
+	//    the slow request completes and subsequent drains happen.
+	releaseSlow, ok := TryAcquireInFlight()
+	if !ok {
+		t.Fatal("expected gate open")
+	}
+	if WaitForInFlight(20 * time.Millisecond) {
+		t.Fatal("expected WaitForInFlight to time out while slow request is active")
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 100; i++ {
+			rel, acquired := TryAcquireInFlight()
+			if acquired {
+				rel()
+			}
+		}
+	}()
+	time.Sleep(5 * time.Millisecond)
+	releaseSlow()
+	<-done
+	if !WaitForInFlight(time.Second) {
+		t.Fatal("expected WaitForInFlight to succeed once all requests finished")
 	}
 }
 

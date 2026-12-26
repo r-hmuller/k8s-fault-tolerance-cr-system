@@ -11,6 +11,7 @@ import (
 	pb "github.com/r-hmuller/k8s-fault-tolerance-cr-system/api/snapshotpb"
 	"github.com/r-hmuller/k8s-cr-daemon/config"
 	"github.com/r-hmuller/k8s-cr-daemon/entity"
+	"github.com/r-hmuller/k8s-cr-daemon/k8s"
 	"github.com/r-hmuller/k8s-cr-daemon/snapshot"
 	"google.golang.org/grpc"
 )
@@ -55,6 +56,7 @@ func main() {
 	config.CheckConfig()
 
 	ctx := context.Background()
+	k8s.StartPreDumpLoop(ctx)
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go listenGrpcServer()

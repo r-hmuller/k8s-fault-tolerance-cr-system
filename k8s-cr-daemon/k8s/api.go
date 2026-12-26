@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/r-hmuller/k8s-cr-daemon/config"
 	"github.com/r-hmuller/k8s-cr-daemon/entity"
@@ -165,10 +166,17 @@ func GetPodByName(ctx context.Context, snapshotRequest entity.SnapshotRequest) (
 	containerName := container.Name
 	containerImage := container.Image
 	containerImageID := ""
+	containerID := ""
+	var containerStartedAt time.Time
 	restoreTag := config.GetBaseRestoreTag(snapshotRequest.ServiceName)
 
 	for _, cs := range pod.Status.ContainerStatuses {
 		if cs.Name == containerName {
+			containerID = strings.TrimPrefix(cs.ContainerID, "cri-o://")
+			containerID = strings.TrimPrefix(containerID, "containerd://")
+			if cs.State.Running != nil {
+				containerStartedAt = cs.State.Running.StartedAt.Time
+			}
 			if cs.Image != "" {
 				containerImage = cs.Image
 			}
@@ -197,13 +205,16 @@ func GetPodByName(ctx context.Context, snapshotRequest entity.SnapshotRequest) (
 	}
 
 	return KubeletSnapshot{
-		Namespace:        pod.Namespace,
-		PodName:          pod.Name,
-		ContainerName:    containerName,
-		ServiceName:      snapshotRequest.ServiceName,
-		RegistryName:     snapshotRequest.RegistryName,
-		ContainerImage:   containerImage,
-		ContainerImageID: containerImageID,
+		Namespace:          pod.Namespace,
+		PodName:            pod.Name,
+		PodUID:             string(pod.UID),
+		ContainerName:      containerName,
+		ContainerID:        containerID,
+		ContainerStartedAt: containerStartedAt,
+		ServiceName:        snapshotRequest.ServiceName,
+		RegistryName:       snapshotRequest.RegistryName,
+		ContainerImage:     containerImage,
+		ContainerImageID:   containerImageID,
 	}, nil
 }
 
@@ -223,6 +234,9 @@ func getPods(ctx context.Context, namespace, labelSelector string) ([]v1.Pod, er
 }
 
 func GenerateKubeletSnapshot(ctx context.Context, data KubeletSnapshot) (string, error) {
+	if config.GetCheckpointMode() == "runc-predump" {
+		return GenerateRuncIncrementalSnapshot(ctx, data)
+	}
 	kubeletApi := os.Getenv("CR_DAEMON_KUBELET_API")
 	ckptTimeout := strings.TrimSpace(os.Getenv("CR_DAEMON_CHECKPOINT_TIMEOUT"))
 	if ckptTimeout == "" {
@@ -452,5 +466,17 @@ func injectImageNameIntoCheckpoint(checkpointPath, imageName, imageID string) er
 // GenerateOCIImageFromSnapshotFile publica o checkpoint CRIU diretamente no
 // registry OCI via streaming HTTP (Nível 2 — zero buildah, zero escrita extra em disco).
 func GenerateOCIImageFromSnapshotFile(ctx context.Context, snapshot string, data KubeletSnapshot) (string, error) {
-	return publishCheckpointStreamingOCI(ctx, snapshot, data)
+	digest, _, err := GenerateOCIImageFromSnapshotFileWithSize(ctx, snapshot, data)
+	return digest, err
+}
+
+// GenerateOCIImageFromSnapshotFileWithSize publica o checkpoint CRIU no registry OCI
+// e retorna também o tamanho real em bytes da camada OCI enviada (importante no modo
+// runc-predump, onde o tamanho achatado difere do delta local em dump-NNN).
+func GenerateOCIImageFromSnapshotFileWithSize(ctx context.Context, snapshot string, data KubeletSnapshot) (string, int64, error) {
+	if IsRuncChainPath(snapshot) {
+		return publishRuncIncrementalStreamingOCI(ctx, runcDirFromPath(snapshot), data)
+	}
+	digest, err := publishCheckpointStreamingOCI(ctx, snapshot, data)
+	return digest, 0, err
 }

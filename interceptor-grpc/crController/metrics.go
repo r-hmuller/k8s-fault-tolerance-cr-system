@@ -29,24 +29,10 @@ var Metrics struct {
 // has finished, or the timeout expires (returns false). When timeout <= 0, it
 // waits without deadline. Recovery and snapshot draining use it before acting.
 func WaitForInFlight(timeout time.Duration) bool {
-	done := make(chan struct{})
-	go func() {
-		TrafficGate.WaitDrained(0)
-		InFlightRequests.Wait()
-		close(done)
-	}()
-	if timeout <= 0 {
-		<-done
+	if TrafficGate.WaitDrained(timeout) {
 		return true
 	}
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case <-done:
-		return true
-	case <-timer.C:
-		Metrics.InFlightWaitTimeouts.Add(1)
-		log.Warn().Dur("timeout", timeout).Msg("Timeout waiting for in-flight requests, proceeding")
-		return false
-	}
+	Metrics.InFlightWaitTimeouts.Add(1)
+	log.Warn().Dur("timeout", timeout).Msg("Timeout waiting for in-flight requests, proceeding")
+	return false
 }

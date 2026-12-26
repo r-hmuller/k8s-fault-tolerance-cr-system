@@ -67,6 +67,7 @@ type K8sPodDetector struct {
 	serviceName   string
 	containerName string
 	labelSelector string
+	healthCheckFn func(ctx context.Context) bool
 	hasBaseline   bool
 	baseline      PodIdentity
 }
@@ -116,6 +117,16 @@ func (d *K8sPodDetector) Check(ctx context.Context) (Verdict, error) {
 		id.RestartCount > d.baseline.RestartCount
 
 	if changed {
+		// Ensure the backend HTTP server AND kube-proxy NodePort/Service route
+		// are actually accepting traffic before firing ReplayBufferedRequests(),
+		// preventing dropped replays during container startup or iptables lag.
+		if d.healthCheckFn != nil && !d.healthCheckFn(ctx) {
+			log.Info().
+				Str("new_pod", id.PodName).
+				Str("new_uid", id.PodUID).
+				Msg("K8s pod identity changed; waiting for backend HTTP health 200 before replay")
+			return VerdictUnknown, nil
+		}
 		log.Warn().
 			Str("old_pod", d.baseline.PodName).
 			Str("old_uid", d.baseline.PodUID).
@@ -375,6 +386,28 @@ func (NoopDetector) Name() string                         { return "none" }
 func (NoopDetector) Check(_ context.Context) (Verdict, error) { return VerdictClean, nil }
 func (NoopDetector) OnSnapshotCompleted(_ context.Context) bool { return true }
 
+func makeHTTPHealthChecker(healthURL string) func(ctx context.Context) bool {
+	client := &http.Client{
+		Timeout: 3 * time.Second,
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+		},
+	}
+	return func(ctx context.Context) bool {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, healthURL, nil)
+		if err != nil {
+			return false
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return false
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode >= 200 && resp.StatusCode < 300
+	}
+}
+
 // NewRecoveryDetector constructs the configured RecoveryDetector for Monitor.
 func NewRecoveryDetector(mode, appURL string) RecoveryDetector {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
@@ -384,13 +417,19 @@ func NewRecoveryDetector(mode, appURL string) RecoveryDetector {
 			log.Error().Err(err).Msg("Failed to initialize K8s pod inspector; falling back to noop detector")
 			return NoopDetector{}
 		}
-		return NewK8sPodDetector(
+		det := NewK8sPodDetector(
 			inspector,
 			config.GetNamespace(),
 			config.GetServiceName(),
 			config.GetTargetContainerName(),
 			config.GetTargetLabelSelector(),
 		)
+		if strings.TrimSpace(appURL) != "" {
+			hbPath := strings.TrimLeft(config.GetHeartBeatPath(), "/")
+			fullHealthURL := strings.TrimRight(appURL, "/") + "/" + hbPath
+			det.healthCheckFn = makeHTTPHealthChecker(fullHealthURL)
+		}
+		return det
 	case "none":
 		return NoopDetector{}
 	default:

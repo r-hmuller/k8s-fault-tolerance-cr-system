@@ -95,6 +95,49 @@ func TestK8sPodDetectorBaselineAndChanges(t *testing.T) {
 	}
 }
 
+func TestK8sPodDetectorWaitsForHealthBeforeRegression(t *testing.T) {
+	insp := &fakePodInspector{
+		found: true,
+		id: PodIdentity{
+			PodUID:        "uid-1",
+			PodName:       "faiss-http-0",
+			ContainerName: "faiss",
+			ContainerID:   "cri-o://ctr-1",
+			Ready:         true,
+		},
+	}
+
+	healthy := false
+	det := NewK8sPodDetector(insp, "default", "faiss-http", "faiss", "app=faiss-http")
+	det.healthCheckFn = func(_ context.Context) bool { return healthy }
+
+	// Baseline establishment does not require healthCheckFn (initial startup).
+	v, err := det.Check(context.Background())
+	if err != nil || v != VerdictClean {
+		t.Fatalf("baseline check=(%v, %v), want (VerdictClean, nil)", v, err)
+	}
+
+	// New pod comes up Ready before HTTP port is listening -> must stay VerdictUnknown.
+	insp.id.PodUID = "uid-2"
+	insp.id.PodName = "faiss-http-1"
+	insp.id.ContainerID = "cri-o://ctr-2"
+	v, err = det.Check(context.Background())
+	if err != nil || v != VerdictUnknown {
+		t.Fatalf("unhealthy new pod check=(%v, %v), want (VerdictUnknown, nil)", v, err)
+	}
+
+	// Once HTTP /health returns 200 -> VerdictRegression fires and baseline advances.
+	healthy = true
+	v, err = det.Check(context.Background())
+	if err != nil || v != VerdictRegression {
+		t.Fatalf("healthy new pod check=(%v, %v), want (VerdictRegression, nil)", v, err)
+	}
+	v, err = det.Check(context.Background())
+	if err != nil || v != VerdictClean {
+		t.Fatalf("post-regression steady check=(%v, %v), want (VerdictClean, nil)", v, err)
+	}
+}
+
 func TestParseTargetPodIdentitySelectsRunningAndNamedContainer(t *testing.T) {
 	raw := []byte(`{
 		"items": [

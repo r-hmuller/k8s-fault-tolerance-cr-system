@@ -1,11 +1,16 @@
 package k8s
 
+import "time"
+
 type KubeletSnapshot struct {
-	Namespace        string
-	PodName          string
-	ContainerName    string
-	ServiceName      string
-	RegistryName     string
-	ContainerImage   string
-	ContainerImageID string
+	Namespace          string
+	PodName            string
+	PodUID             string
+	ContainerName      string
+	ContainerID        string
+	ContainerStartedAt time.Time
+	ServiceName        string
+	RegistryName       string
+	ContainerImage     string
+	ContainerImageID   string
 }

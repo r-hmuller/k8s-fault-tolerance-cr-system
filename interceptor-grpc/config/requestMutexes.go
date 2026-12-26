@@ -125,6 +125,15 @@ var snapshotWatermark atomic.Uint64
 // UpdateRequestsToSnapshoted). It only ever increases.
 var snapshotEpoch atomic.Uint64
 
+// gcBlocked prevents ClearRequestsMap from removing buffered entries while a
+// restore reservation is active, ensuring requests needed for replay survive.
+var gcBlocked atomic.Bool
+
+// SetBufferGCBlocked enables or disables buffer garbage collection.
+func SetBufferGCBlocked(blocked bool) {
+	gcBlocked.Store(blocked)
+}
+
 func init() {
 	for i := range shards {
 		shards[i].m = make(map[uint64]*BufferedRequest)
@@ -240,6 +249,9 @@ func ClearRequestsMap() {
 // Each shard is locked on its own, so writers only ever wait on 1/numShards
 // of the buffer, never on a whole-buffer stop-the-world.
 func clearRequestsOnce() {
+	if gcBlocked.Load() {
+		return
+	}
 	// Snapshoted: sempre coletável (já está durável no checkpoint).
 	// Processed: só coletável quando checkpoint está DESLIGADO (evita memory
 	// leak em runs longos sem snapshot). Com checkpoint ligado, Processed é
@@ -270,9 +282,9 @@ func clearRequestsOnce() {
 // entries are taken out of the buffer in the same critical section, so two
 // concurrent callers can never receive the same request.
 // Sorting happens after every lock is released.
-func collectReprocessable(remove bool) []*BufferedRequest {
-	watermark := snapshotWatermark.Load()
-
+// collectReprocessableSince gathers every request not yet covered by watermark
+// (Pending or Processed), ordered by applyOrder/requestNumber.
+func collectReprocessableSince(watermark uint64, remove bool) []*BufferedRequest {
 	// Upper-bound estimate of the result size, to avoid regrowing the slice.
 	var out []*BufferedRequest
 	if est := int64(requestNumber.Load()) - int64(watermark); est > 0 {
@@ -301,16 +313,6 @@ func collectReprocessable(remove bool) []*BufferedRequest {
 		}
 	}
 
-	// Replay order. Requests whose apply order the backend reported go first,
-	// in that order: it is the order in which they actually took effect, which
-	// can differ from the request numbers when requests overlapped. Requests
-	// without one (in flight when the backend died, failed, or a backend that
-	// does not report it) follow, by request number. With a backend that
-	// reports nothing this is the plain request-number order.
-	//
-	// Orders from different backend incarnations are never mixed: a replay
-	// takes every request not covered by a snapshot at once, and the
-	// re-registered ones carry orders from the restored counter.
 	sort.Slice(out, func(i, j int) bool {
 		a, b := out[i], out[j]
 		ao, bo := a.applyOrder.Load(), b.applyOrder.Load()
@@ -327,6 +329,16 @@ func collectReprocessable(remove bool) []*BufferedRequest {
 		return a.RequestNumber < b.RequestNumber
 	})
 	return out
+}
+
+func collectReprocessable(remove bool) []*BufferedRequest {
+	return collectReprocessableSince(snapshotWatermark.Load(), remove)
+}
+
+// TakeReprocessableRequestsSince atomically removes and returns every buffered
+// request strictly after watermark (or marked late), ordered for replay.
+func TakeReprocessableRequestsSince(watermark uint64) []*BufferedRequest {
+	return collectReprocessableSince(watermark, true)
 }
 
 // GetReprocessableRequests returns all requests that are pending or processed but not snapshoted
@@ -370,4 +382,20 @@ func RemoveRequestFromBuffer(requestNum uint64) {
 	s.mu.Lock()
 	s.removeLocked(requestNum)
 	s.mu.Unlock()
+}
+
+// ResetRequestBufferForTest clears all buffered entries and resets counters
+// between unit tests.
+func ResetRequestBufferForTest() {
+	for i := range shards {
+		s := &shards[i]
+		s.mu.Lock()
+		s.m = make(map[uint64]*BufferedRequest)
+		s.mu.Unlock()
+	}
+	requestNumber.Store(0)
+	bufferedCount.Store(0)
+	snapshotWatermark.Store(0)
+	snapshotEpoch.Store(0)
+	gcBlocked.Store(false)
 }
