@@ -245,6 +245,11 @@ func ClearRequestsMap() {
 	}
 }
 
+// RunBufferGCOnceForTest runs a single synchronous garbage-collection pass for deterministic tests.
+func RunBufferGCOnceForTest() {
+	clearRequestsOnce()
+}
+
 // clearRequestsOnce is one garbage-collection pass of ClearRequestsMap.
 // Each shard is locked on its own, so writers only ever wait on 1/numShards
 // of the buffer, never on a whole-buffer stop-the-world.
