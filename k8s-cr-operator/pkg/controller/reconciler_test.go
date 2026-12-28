@@ -222,3 +222,74 @@ func TestDeletingCRDoesNotRecreatePod(t *testing.T) {
 		t.Fatalf("expected 0 pods for deleting CR, got %d", len(pods.Items))
 	}
 }
+
+func TestOperatorRecoversRestoreCountAfterStatusConflict(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(types.RestoreReservation{
+			Active:       true,
+			RestoreID:    1,
+			ImageDigest:  "sha256:abcdef123456",
+			Watermark:    6,
+			Generation:   1,
+			UseBaseImage: false,
+		})
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	cr := makeTestCR("llama-server", srv.URL, true)
+	rec, kube, dyn := newTestHarness(t, cr)
+
+	// Create initial pod-0 and mark it Running
+	_, _ = rec.Reconcile(ctx, "default", "llama-server")
+	pod0, _ := kube.CoreV1().Pods("default").Get(ctx, "llama-server-0", metav1.GetOptions{})
+	pod0.UID = "pod-uid-0"
+	pod0.Status.Phase = corev1.PodRunning
+	_, _ = kube.CoreV1().Pods("default").Update(ctx, pod0, metav1.UpdateOptions{})
+	_, _ = rec.Reconcile(ctx, "default", "llama-server")
+
+	// Delete pod-0 and create pod-1 via Reconcile
+	_ = kube.CoreV1().Pods("default").Delete(ctx, "llama-server-0", metav1.DeleteOptions{})
+	if _, err := rec.Reconcile(ctx, "default", "llama-server"); err != nil {
+		t.Fatalf("restore reconcile failed: %v", err)
+	}
+
+	// Simulate that UpdateStatus had failed right after creating pod-1 by rolling CR status back to RestoreCount=0
+	u, _ := dyn.Resource(types.GVR).Namespace("default").Get(ctx, "llama-server", metav1.GetOptions{})
+	u.Object["status"] = map[string]interface{}{
+		"phase":         "Running",
+		"activePodName": "llama-server-0",
+		"activePodUID":  "pod-uid-0",
+		"restoreCount":  int64(0),
+	}
+	_, _ = dyn.Resource(types.GVR).Namespace("default").Update(ctx, u, metav1.UpdateOptions{})
+
+	// Next reconcile enters Case 1 (active pod-1 exists) and must recover RestoreCount=1 + digest/watermark from Pod annotations!
+	pod1, _ := kube.CoreV1().Pods("default").Get(ctx, "llama-server-1", metav1.GetOptions{})
+	pod1.UID = "pod-uid-1"
+	pod1.Status.Phase = corev1.PodRunning
+	pod1.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	_, _ = kube.CoreV1().Pods("default").Update(ctx, pod1, metav1.UpdateOptions{})
+
+	if _, err := rec.Reconcile(ctx, "default", "llama-server"); err != nil {
+		t.Fatalf("recovery sync reconcile failed: %v", err)
+	}
+	u2, _ := dyn.Resource(types.GVR).Namespace("default").Get(ctx, "llama-server", metav1.GetOptions{})
+	st, err := unstructuredToWorkload(u2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Status.RestoreCount != 1 || !st.Status.UsedCheckpointOnLastRestore ||
+		st.Status.LastRestoredDigest != "sha256:abcdef123456" || st.Status.LastRestoredWatermark != 6 {
+		t.Fatalf("failed to recover restore status from pod annotations: %+v", st.Status)
+	}
+
+	// Second crash must now cleanly create llama-server-2 (no collision with llama-server-1)
+	_ = kube.CoreV1().Pods("default").Delete(ctx, "llama-server-1", metav1.DeleteOptions{})
+	if _, err := rec.Reconcile(ctx, "default", "llama-server"); err != nil {
+		t.Fatalf("second restore reconcile failed: %v", err)
+	}
+	if _, err := kube.CoreV1().Pods("default").Get(ctx, "llama-server-2", metav1.GetOptions{}); err != nil {
+		t.Fatalf("expected llama-server-2 after second crash, got %v", err)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -132,13 +133,28 @@ func isPodDead(pod *corev1.Pod) bool {
 	return false
 }
 
-func buildPod(cw *types.CheckpointWorkload, podName, image string, pullPolicy corev1.PullPolicy, stripArgs bool) *corev1.Pod {
+const (
+	annRestoreGen       = "cr.ufsc.br/restore-gen"
+	annUsedCheckpoint   = "cr.ufsc.br/used-checkpoint"
+	annRestoredDigest   = "cr.ufsc.br/restored-digest"
+	annRestoredWatermark = "cr.ufsc.br/restored-watermark"
+)
+
+func buildPod(cw *types.CheckpointWorkload, podName, image string, pullPolicy corev1.PullPolicy, stripArgs bool, restoreAnns map[string]string) *corev1.Pod {
 	tpl := cw.Spec.Template.DeepCopy()
 	labels := make(map[string]string, len(tpl.Labels)+1)
 	for k, v := range tpl.Labels {
 		labels[k] = v
 	}
 	labels["cr.ufsc.br/workload"] = cw.Name
+
+	annotations := make(map[string]string, len(tpl.Annotations)+len(restoreAnns))
+	for k, v := range tpl.Annotations {
+		annotations[k] = v
+	}
+	for k, v := range restoreAnns {
+		annotations[k] = v
+	}
 
 	spec := tpl.Spec
 	spec.RestartPolicy = corev1.RestartPolicyNever
@@ -163,7 +179,7 @@ func buildPod(cw *types.CheckpointWorkload, podName, image string, pullPolicy co
 			Name:        podName,
 			Namespace:   cw.Namespace,
 			Labels:      labels,
-			Annotations: tpl.Annotations,
+			Annotations: annotations,
 			OwnerReferences: []metav1.OwnerReference{
 				{
 					APIVersion:         types.Group + "/" + types.Version,
@@ -177,6 +193,15 @@ func buildPod(cw *types.CheckpointWorkload, podName, image string, pullPolicy co
 		},
 		Spec: spec,
 	}
+}
+
+func podContainerImage(pod *corev1.Pod, targetName string) string {
+	for _, c := range pod.Spec.Containers {
+		if targetName == "" || c.Name == targetName {
+			return c.Image
+		}
+	}
+	return ""
 }
 
 // Reconcile brings the cluster state in line with a CheckpointWorkload CR.
@@ -229,7 +254,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, namespace, name string) (tim
 		}
 	}
 
-	// Case 1: Active healthy or pending Pod exists -> sync status only.
+	// Case 1: Active healthy or pending Pod exists -> sync status (including
+	// any restore metadata stamped on the Pod in case a prior UpdateStatus failed).
 	if activePod != nil {
 		newPhase := cw.Status.Phase
 		if isPodReady(activePod) {
@@ -237,12 +263,29 @@ func (r *Reconciler) Reconcile(ctx context.Context, namespace, name string) (tim
 		} else if newPhase == "" {
 			newPhase = "Starting"
 		}
-		if cw.Status.ActivePodUID != string(activePod.UID) || cw.Status.ActivePodName != activePod.Name || cw.Status.Phase != newPhase {
-			st := cw.Status
-			st.Phase = newPhase
-			st.ActivePodName = activePod.Name
-			st.ActivePodUID = string(activePod.UID)
-			st.LastError = ""
+		st := cw.Status
+		statusDirty := st.ActivePodUID != string(activePod.UID) || st.ActivePodName != activePod.Name || st.Phase != newPhase
+		st.Phase = newPhase
+		st.ActivePodName = activePod.Name
+		st.ActivePodUID = string(activePod.UID)
+		st.LastError = ""
+
+		if genStr := activePod.Annotations[annRestoreGen]; genStr != "" {
+			if podGen, perr := strconv.ParseInt(genStr, 10, 64); perr == nil && podGen > st.RestoreCount {
+				st.RestoreCount = podGen
+				st.UsedCheckpointOnLastRestore = activePod.Annotations[annUsedCheckpoint] == "true"
+				st.LastRestoredDigest = activePod.Annotations[annRestoredDigest]
+				if wm, werr := strconv.ParseUint(activePod.Annotations[annRestoredWatermark], 10, 64); werr == nil {
+					st.LastRestoredWatermark = wm
+				}
+				if img := podContainerImage(activePod, cw.Spec.ContainerName); img != "" {
+					st.LastRestoredImage = img
+				}
+				statusDirty = true
+			}
+		}
+
+		if statusDirty {
 			if err := r.updateStatus(ctx, u, st); err != nil {
 				return 0, err
 			}
@@ -258,7 +301,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, namespace, name string) (tim
 	// Case 2: Initial Pod creation (no prior incarnation ever existed).
 	if cw.Status.ActivePodUID == "" && len(deadPods) == 0 && len(terminatingPods) == 0 {
 		podName := fmt.Sprintf("%s-0", cw.Name)
-		pod := buildPod(cw, podName, cw.Spec.BaseImage, corev1.PullIfNotPresent, false)
+		pod := buildPod(cw, podName, cw.Spec.BaseImage, corev1.PullIfNotPresent, false, nil)
 		created, err := r.KubeClient.CoreV1().Pods(namespace).Create(ctx, pod, metav1.CreateOptions{})
 		if err != nil {
 			if apierrors.IsAlreadyExists(err) {
@@ -334,7 +377,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, namespace, name string) (tim
 
 	nextGen := cw.Status.RestoreCount + 1
 	podName := fmt.Sprintf("%s-%d", cw.Name, nextGen)
-	replacement := buildPod(cw, podName, chosenImage, pullPolicy, stripArgs)
+	restoreAnns := map[string]string{
+		annRestoreGen:        strconv.FormatInt(nextGen, 10),
+		annUsedCheckpoint:    strconv.FormatBool(usedCkpt),
+		annRestoredDigest:    res.ImageDigest,
+		annRestoredWatermark: strconv.FormatUint(res.Watermark, 10),
+	}
+	replacement := buildPod(cw, podName, chosenImage, pullPolicy, stripArgs, restoreAnns)
 	created, err := r.KubeClient.CoreV1().Pods(namespace).Create(ctx, replacement, metav1.CreateOptions{})
 	if err != nil {
 		if apierrors.IsAlreadyExists(err) {

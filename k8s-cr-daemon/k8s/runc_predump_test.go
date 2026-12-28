@@ -167,3 +167,24 @@ func TestErrorMatchers(t *testing.T) {
 		t.Fatalf("expected connected TCP socket error match")
 	}
 }
+
+func TestShortCIDAndManifestDigestFallback(t *testing.T) {
+	if got := shortCID("abc"); got != "abc" {
+		t.Fatalf("shortCID short input = %q, want abc", got)
+	}
+	if got := shortCID("0123456789abcdef"); got != "0123456789ab" {
+		t.Fatalf("shortCID long input = %q, want 0123456789ab", got)
+	}
+
+	manifest := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json"}`)
+	if got := resolveManifestDigest("sha256:fromheader", manifest); got != "sha256:fromheader" {
+		t.Fatalf("expected header digest, got %q", got)
+	}
+	fallback := resolveManifestDigest("", manifest)
+	if fallback == "" || fallback == "sha256:fromheader" {
+		t.Fatalf("unexpected fallback manifest digest %q", fallback)
+	}
+	if fallback != resolveManifestDigest("   ", manifest) {
+		t.Fatalf("whitespace header should trigger deterministic manifest sha256 fallback")
+	}
+}

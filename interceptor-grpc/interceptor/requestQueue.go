@@ -55,6 +55,45 @@ func AddToQueueForReprocess(data config.RequestData) {
 	signalQueueNotify()
 }
 
+// PrependToQueueForReprocess inserts an ordered batch of buffered requests at
+// the front of replayQueue. When a second crash strikes mid-replay, previously
+// executed items re-taken from the buffer are prepended ahead of the unexecuted
+// tail still sitting in replayQueue, preserving exact causal order.
+func PrependToQueueForReprocess(batch []config.RequestData) {
+	if len(batch) == 0 {
+		return
+	}
+	items := make([]QueueHttpRequest, len(batch))
+	for i, d := range batch {
+		items[i] = QueueHttpRequest{Data: d}
+	}
+	queueMutex.Lock()
+	replayQueue = append(items, replayQueue...)
+	updateQueueLengthLocked()
+	queueMutex.Unlock()
+	signalQueueNotify()
+}
+
+// RequeueReplayFront places a single interrupted or transiently failed replay
+// item back at the head of replayQueue so it is retried before any subsequent
+// replay or live request.
+func RequeueReplayFront(req QueueHttpRequest) {
+	queueMutex.Lock()
+	replayQueue = append([]QueueHttpRequest{req}, replayQueue...)
+	updateQueueLengthLocked()
+	queueMutex.Unlock()
+	signalQueueNotify()
+}
+
+// ClearQueuesForTest empties both queues between unit tests.
+func ClearQueuesForTest() {
+	queueMutex.Lock()
+	replayQueue = replayQueue[:0]
+	liveQueue = liveQueue[:0]
+	updateQueueLengthLocked()
+	queueMutex.Unlock()
+}
+
 // GetRequestFromQueue dequeues the next item, always draining replayQueue
 // completely before taking any request from liveQueue.
 func GetRequestFromQueue() (QueueHttpRequest, error) {

@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -24,6 +25,13 @@ import (
 )
 
 const runcChainPrefix = "runc-chain:"
+
+func shortCID(cid string) string {
+	if len(cid) > 12 {
+		return cid[:12]
+	}
+	return cid
+}
 
 type containerChainState struct {
 	mu          sync.Mutex
@@ -195,7 +203,7 @@ func RunPreDump(ctx context.Context, data KubeletSnapshot) error {
 	st.lastOpTime = time.Now()
 	log.Info().
 		Str("pod", data.PodName).
-		Str("cid", data.ContainerID[:12]).
+		Str("cid", shortCID(data.ContainerID)).
 		Str("dir", imgDir).
 		Int64("predump_wall_ms", dur.Milliseconds()).
 		Msg("Background CRIU pre-dump completed")
@@ -253,7 +261,7 @@ func GenerateRuncIncrementalSnapshot(ctx context.Context, data KubeletSnapshot) 
 		log.Info().
 			Str("namespace", data.Namespace).
 			Str("pod", data.PodName).
-			Str("cid", data.ContainerID[:12]).
+			Str("cid", shortCID(data.ContainerID)).
 			Str("parent", st.lastDir).
 			Str("image_path", imgDir).
 			Int("attempt", attempt+1).
@@ -298,7 +306,7 @@ func GenerateRuncIncrementalSnapshot(ctx context.Context, data KubeletSnapshot) 
 	log.Info().
 		Str("namespace", data.Namespace).
 		Str("pod", data.PodName).
-		Str("cid", data.ContainerID[:12]).
+		Str("cid", shortCID(data.ContainerID)).
 		Str("image_path", imgDir).
 		Msg("Incremental runc checkpoint created (container unfrozen)")
 
@@ -819,7 +827,7 @@ func publishRuncIncrementalStreamingOCI(ctx context.Context, leafDir string, dat
 
 	imgCfg := ociImageConfig{
 		Created:      time.Now().UTC().Format(time.RFC3339Nano),
-		Architecture: "amd64",
+		Architecture: runtime.GOARCH,
 		OS:           "linux",
 	}
 	imgCfg.RootFS.Type = "layers"
@@ -879,10 +887,7 @@ func publishRuncIncrementalStreamingOCI(ctx context.Context, leafDir string, dat
 		return "", layerSize, fmt.Errorf("registry manifest PUT returned %d: %s", mResp.StatusCode, string(mBody))
 	}
 
-	manifestDigest := strings.TrimSpace(mResp.Header.Get("Docker-Content-Digest"))
-	if manifestDigest == "" {
-		manifestDigest = layerDigest
-	}
+	manifestDigest := resolveManifestDigest(mResp.Header.Get("Docker-Content-Digest"), manifestBytes)
 
 	log.Info().
 		Str("service", data.ServiceName).

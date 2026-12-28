@@ -21,6 +21,15 @@ import (
 // bufferFullLogged keeps the "buffer is full" warning to one line per episode.
 var bufferFullLogged atomic.Bool
 
+// Replay retry tuning for transient backend errors (e.g., kube-proxy route lag
+// or backend warming up right after Ready). Package variables so unit tests can
+// tighten backoff without slow sleeps.
+var (
+	replayRetryBaseDelay = 250 * time.Millisecond
+	replayRetryMaxDelay  = 5 * time.Second
+	replayMaxRetries     = 8
+)
+
 var lock = &sync.RWMutex{}
 var singleInstance *http.Client
 var singleInstanceTimeout time.Duration
@@ -101,12 +110,103 @@ func processQueue(ctx context.Context) {
 			// Replay-only items (no waiting client) were taken out of the
 			// buffer just before being queued, so re-registering them must
 			// never be refused by the buffer cap.
-			res := forwardBuffered(request.Data, request.RespCh == nil)
-			releaseInFlight()
 			if request.RespCh != nil {
+				res := forwardBuffered(request.Data, false)
+				releaseInFlight()
 				// Canal buffered(1): se o handler já desistiu (timeout/
 				// desconexão), o send não bloqueia e o resultado é descartado.
 				request.RespCh <- res
+				continue
+			}
+
+			// Replay-only forwarding: verify 2xx outcome instead of silently
+			// swallowing transport errors or 503 startup responses.
+			inFlightHeld := true
+			releaseOnce := func() {
+				if inFlightHeld {
+					releaseInFlight()
+					inFlightHeld = false
+				}
+			}
+			requeued := false
+			delay := replayRetryBaseDelay
+			for attempt := 0; attempt <= replayMaxRetries; attempt++ {
+				res := forwardBuffered(request.Data, true)
+				if res.Status >= 200 && res.Status < 300 {
+					break
+				}
+				// Client 4xx errors are deterministic and will not succeed on retry.
+				if res.Status >= 400 && res.Status < 500 {
+					crController.Metrics.ReplayFailures.Add(1)
+					log.Error().Int("status", res.Status).Str("path", request.Data.Path).
+						Msg("Replay request returned 4xx; not retrying")
+					break
+				}
+				// If container went unavailable or is restoring/snapshotting, push
+				// back to head of replayQueue and pause until the next recovery.
+				if ctx.Err() != nil || crController.IsContainerUnavailable.Load() ||
+					crController.IsRestoringSnapshot.Load() || crController.IsDoingSnapshot.Load() {
+					RequeueReplayFront(request)
+					requeued = true
+					break
+				}
+				if attempt == replayMaxRetries {
+					crController.Metrics.ReplayFailures.Add(1)
+					log.Error().Int("status", res.Status).Str("path", request.Data.Path).
+						Int("attempts", attempt+1).
+						Msg("Replay request exhausted retries on 5xx/transport error; re-queuing at head")
+					RequeueReplayFront(request)
+					requeued = true
+					break
+				}
+				crController.Metrics.ReplayRetries.Add(1)
+				log.Warn().Int("status", res.Status).Str("path", request.Data.Path).
+					Int("attempt", attempt+1).Dur("backoff", delay).
+					Msg("Transient replay failure; retrying before advancing queue")
+				releaseOnce()
+				timer := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					RequeueReplayFront(request)
+					requeued = true
+				case <-crController.TrafficGate.StateChanged():
+					timer.Stop()
+				case <-timer.C:
+				}
+				if requeued {
+					break
+				}
+				if crController.IsContainerUnavailable.Load() ||
+					crController.IsRestoringSnapshot.Load() || crController.IsDoingSnapshot.Load() {
+					RequeueReplayFront(request)
+					requeued = true
+					break
+				}
+				releaseInFlight = crController.AcquireInFlightForQueue()
+				inFlightHeld = true
+				delay *= 2
+				if delay > replayRetryMaxDelay {
+					delay = replayRetryMaxDelay
+				}
+			}
+			releaseOnce()
+			if requeued {
+				// Avoid a tight spin when retries exhausted while container is still
+				// marked available; yield briefly until gate closes or fallback ticks.
+				if !crController.IsContainerUnavailable.Load() &&
+					!crController.IsRestoringSnapshot.Load() && !crController.IsDoingSnapshot.Load() {
+					timer := time.NewTimer(delay)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						return
+					case <-crController.TrafficGate.StateChanged():
+						timer.Stop()
+					case <-timer.C:
+					}
+				}
+				break
 			}
 		}
 		if QueueLength.Load() == 0 {
@@ -202,7 +302,17 @@ func forwardBuffered(data config.RequestData, replay bool) config.Result {
 		bufferFullLogged.Store(false)
 	}
 	res := sendRequest(data, requestNumber)
-	config.UpdateRequestToProcessedWithOrder(requestNumber, res.ApplyOrder)
+	if replay && (res.Status < 200 || res.Status >= 300) {
+		// Do not mark a failed replay as Processed in the buffer; the queue
+		// worker will retry or re-queue it at the head of replayQueue.
+		config.RemoveRequestFromBuffer(requestNumber)
+		return res
+	}
+	applyOrder := res.ApplyOrder
+	if applyOrder == 0 && replay {
+		applyOrder = data.OriginalApplyOrder
+	}
+	config.UpdateRequestToProcessedWithOrder(requestNumber, applyOrder)
 	return res
 }
 

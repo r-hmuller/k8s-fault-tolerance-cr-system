@@ -129,7 +129,20 @@ var (
 	latestCommittedGen uint64
 	fencedMaxGen       uint64
 	digestToWatermark  = make(map[string]uint64)
+
+	// Test-only ablation toggles used by B1 protocol verification to exercise
+	// weakened variants directly against the production crController code path.
+	// Always false in production; cleared by ResetRestoreStateForTest.
+	disableDigestPinningForTest   atomic.Bool
+	disableGenerationFenceForTest atomic.Bool
 )
+
+// SetProtocolAblationForTest toggles digest-cut pinning and/or generation
+// fencing inside crController for deterministic ablation testing only.
+func SetProtocolAblationForTest(disablePinning, disableFence bool) {
+	disableDigestPinningForTest.Store(disablePinning)
+	disableGenerationFenceForTest.Store(disableFence)
+}
 
 func ensureRestoreReservationLocked(raiseFence bool) RestoreReservation {
 	restoreMu.Lock()
@@ -210,6 +223,9 @@ func ResetRestoreStateForTest() {
 	IsContainerUnavailable.Store(false)
 	IsDoingSnapshot.Store(false)
 	IsPublishingSnapshot.Store(false)
+	disableDigestPinningForTest.Store(false)
+	disableGenerationFenceForTest.Store(false)
+	config.SetPendingSnapshotWatermark(0)
 	config.SetBufferGCBlocked(false)
 }
 
@@ -267,6 +283,7 @@ func ReleaseSnapshotCycle() {
 	ReleaseFreezeGate()
 	IsPublishingSnapshot.Store(false)
 	canaryHookRanForCurrent.Store(false)
+	config.SetPendingSnapshotWatermark(0)
 	config.SnapshotLock.Lock()
 	config.IsSnapshotBeingTaken = false
 	config.SnapshotLock.Unlock()
@@ -309,7 +326,13 @@ var CanaryVerdictPending atomic.Bool
 // the original handler returns and must never be stored or replayed.
 type ReprocessCallback func(data config.RequestData)
 
+// ReprocessBatchCallback enqueues a whole ordered batch of buffered requests at
+// the front of the replay queue so a mid-replay crash preserves strict order
+// ahead of any unexecuted tail still sitting in the replay queue.
+type ReprocessBatchCallback func(batch []config.RequestData)
+
 var reprocessCallback ReprocessCallback
+var reprocessBatchCallback ReprocessBatchCallback
 var drainConnectionsCallback atomic.Pointer[func()]
 
 // snapshotCompletedHook roda quando um snapshot conclui (Reply "completed"),
@@ -327,6 +350,12 @@ func RegisterSnapshotCompletedHook(fn func()) {
 // RegisterReprocessCallback allows the interceptor package to register its AddRequestToQueue function
 func RegisterReprocessCallback(callback ReprocessCallback) {
 	reprocessCallback = callback
+}
+
+// RegisterReprocessBatchCallback allows the interceptor package to register its
+// ordered front-prepend callback for crash-safe mid-replay recovery.
+func RegisterReprocessBatchCallback(callback ReprocessBatchCallback) {
+	reprocessBatchCallback = callback
 }
 
 // RegisterDrainConnectionsCallback registra a função que fecha conexões keep-alive
@@ -384,7 +413,7 @@ func (s *server) ReprocessRequests(_ context.Context, _ *failurepb.RestoreReques
 // (o replay re-registra sob um número novo). Retorna o total enfileirado.
 // Chamado pelo gRPC ReprocessRequests e pelo heartbeat ao detectar recuperação.
 func ReplayBufferedRequests() int {
-	if reprocessCallback == nil {
+	if reprocessCallback == nil && reprocessBatchCallback == nil {
 		log.Warn().Msg("Reprocess callback not registered")
 		return 0
 	}
@@ -393,7 +422,7 @@ func ReplayBufferedRequests() int {
 	hasRes := activeRestore.Active
 	resID := activeRestore.RestoreID
 	resDigest := activeRestore.ImageDigest
-	if hasRes {
+	if hasRes && !disableDigestPinningForTest.Load() {
 		cut = activeRestore.Watermark
 	}
 	restoreMu.Unlock()
@@ -401,8 +430,22 @@ func ReplayBufferedRequests() int {
 	// Take, não Get+Remove: tira as entradas do buffer atomicamente usando o
 	// corte reservado para o digest efetivamente restaurado.
 	reprocessableRequests := config.TakeReprocessableRequestsSince(cut)
+	batch := make([]config.RequestData, 0, len(reprocessableRequests))
 	for _, bufferedReq := range reprocessableRequests {
-		reprocessCallback(bufferedReq.Data)
+		data := bufferedReq.Data
+		if ao := bufferedReq.ApplyOrder(); ao != 0 {
+			data.OriginalApplyOrder = ao
+		}
+		batch = append(batch, data)
+	}
+	if reprocessBatchCallback != nil {
+		if len(batch) > 0 {
+			reprocessBatchCallback(batch)
+		}
+	} else {
+		for _, data := range batch {
+			reprocessCallback(data)
+		}
 	}
 	Metrics.ReplayedRequests.Add(uint64(len(reprocessableRequests)))
 
@@ -497,7 +540,7 @@ func (s *server) Reply(_ context.Context, replySnapshot *snapshotpb.ReplySnapsho
 		// sobrescrever o digest reservado para o replay.
 		restoreMu.Lock()
 		preCrashGen := replySnapshot.SnapshotGeneration != 0 && replySnapshot.SnapshotGeneration <= fencedMaxGen
-		fenced := preCrashGen || activeRestore.Active || IsContainerUnavailable.Load() || IsRestoringSnapshot.Load()
+		fenced := !disableGenerationFenceForTest.Load() && (preCrashGen || activeRestore.Active || IsContainerUnavailable.Load() || IsRestoringSnapshot.Load())
 		if fenced {
 			resID := activeRestore.RestoreID
 			resWM := activeRestore.Watermark

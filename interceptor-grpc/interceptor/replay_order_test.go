@@ -310,3 +310,171 @@ func TestBufferLimitRefusesNewWritesWith503ButNeverTheReplay(t *testing.T) {
 		t.Fatalf("stats = limit %d, total %d, rejected %d", s.Buffer.Limit, s.Buffer.Total, s.Counters.RejectedRequests)
 	}
 }
+
+// TestReplayRetriesTransientErrorsAndPreservesOrder verifies that when the
+// restored backend transiently returns 503/500 right after becoming Ready,
+// processQueue retries instead of silently dropping the replay request.
+func TestReplayRetriesTransientErrorsAndPreservesOrder(t *testing.T) {
+	origDelay, origMax := replayRetryBaseDelay, replayMaxRetries
+	replayRetryBaseDelay = 5 * 1e6 // 5ms
+	replayMaxRetries = 5
+	t.Cleanup(func() {
+		replayRetryBaseDelay = origDelay
+		replayMaxRetries = origMax
+		ClearQueuesForTest()
+		crController.RegisterReprocessCallback(nil)
+		crController.RegisterReprocessBatchCallback(nil)
+		config.ResetRequestBufferForTest()
+		crController.ResetRestoreStateForTest()
+	})
+
+	config.ResetRequestBufferForTest()
+	crController.ResetRestoreStateForTest()
+	ClearQueuesForTest()
+	crController.Metrics.ReplayRetries.Store(0)
+
+	var (
+		mu       sync.Mutex
+		attempts = map[string]int{}
+		applied  []string
+	)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		mu.Lock()
+		attempts[p]++
+		att := attempts[p]
+		if p == "/1" && att <= 2 {
+			mu.Unlock()
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		applied = append(applied, p)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(backend.Close)
+	startQueue(t, backend.URL, true)
+
+	crController.RegisterReprocessCallback(AddToQueueForReprocess)
+	crController.RegisterReprocessBatchCallback(PrependToQueueForReprocess)
+
+	for _, p := range []string{"/1", "/2", "/3"} {
+		n := config.SaveRequestToBuffer(config.RequestData{Method: http.MethodPost, Path: p})
+		config.UpdateRequestToProcessed(n)
+	}
+
+	if n := crController.ReplayBufferedRequests(); n != 3 {
+		t.Fatalf("replayed %d, want 3", n)
+	}
+	waitFor(t, "replay with retries to drain", func() bool {
+		return QueueLength.Load() == 0 && !crController.IsRunningPendingRequestQueue.Load()
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if got := strings.Join(applied, ","); got != "/1,/2,/3" {
+		t.Fatalf("applied = %q, want \"/1,/2,/3\"", got)
+	}
+	if crController.Metrics.ReplayRetries.Load() < 2 {
+		t.Fatalf("expected >=2 replay retries recorded, got %d", crController.Metrics.ReplayRetries.Load())
+	}
+	if got := len(config.GetReprocessableRequests()); got != 3 {
+		t.Fatalf("expected 3 re-registered buffer entries after replay, got %d", got)
+	}
+}
+
+// TestMidReplayCrashPreservesOrderAcrossSecondRestore simulates a replacement
+// Pod crashing mid-replay after applying /1 and rejecting /2 with 503 while
+// [/3, /4] remain in replayQueue. On the next recovery, the re-taken /1 must
+// be prepended ahead of [/2, /3, /4] so Pod #3 executes exact order /1..4.
+func TestMidReplayCrashPreservesOrderAcrossSecondRestore(t *testing.T) {
+	origDelay, origMax := replayRetryBaseDelay, replayMaxRetries
+	replayRetryBaseDelay = 5 * 1e6 // 5ms
+	replayMaxRetries = 5
+	t.Cleanup(func() {
+		replayRetryBaseDelay = origDelay
+		replayMaxRetries = origMax
+		ClearQueuesForTest()
+		crController.RegisterReprocessCallback(nil)
+		crController.RegisterReprocessBatchCallback(nil)
+		config.ResetRequestBufferForTest()
+		crController.ResetRestoreStateForTest()
+	})
+
+	config.ResetRequestBufferForTest()
+	crController.ResetRestoreStateForTest()
+	ClearQueuesForTest()
+
+	var (
+		mu         sync.Mutex
+		pod3Active bool
+		applied3   []string
+		crashHit   = make(chan struct{})
+		crashOnce  sync.Once
+	)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		mu.Lock()
+		isPod3 := pod3Active
+		mu.Unlock()
+
+		if !isPod3 {
+			if p == "/1" {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			// Pod #2 crashes right as /2 arrives: Operator calls BeginRestore()!
+			crController.BeginRestore()
+			crashOnce.Do(func() { close(crashHit) })
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+
+		mu.Lock()
+		applied3 = append(applied3, p)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(backend.Close)
+	startQueue(t, backend.URL, true)
+
+	crController.RegisterReprocessCallback(AddToQueueForReprocess)
+	crController.RegisterReprocessBatchCallback(PrependToQueueForReprocess)
+
+	for _, p := range []string{"/1", "/2", "/3", "/4"} {
+		n := config.SaveRequestToBuffer(config.RequestData{Method: http.MethodPost, Path: p})
+		config.UpdateRequestToProcessed(n)
+	}
+
+	// First crash recovery onto Pod #2
+	_ = crController.BeginRestore()
+	if n := crController.ReplayBufferedRequests(); n != 4 {
+		t.Fatalf("first replay queued %d, want 4", n)
+	}
+	crController.SetContainerUnavailable(false)
+
+	// Wait until Pod #2 crashes on /2 and processQueue halts with [/2, /3, /4] in replayQueue
+	receive(t, crashHit)
+	waitFor(t, "queue worker to pause after mid-replay crash", func() bool {
+		return !crController.IsRunningPendingRequestQueue.Load() && ReplayQueueLength() == 3
+	})
+
+	// Pod #3 comes up fresh from base image (wm=0) -> ReplayBufferedRequests prepends [/1] ahead of [/2, /3, /4]
+	mu.Lock()
+	pod3Active = true
+	mu.Unlock()
+	if n := crController.ReplayBufferedRequests(); n != 1 {
+		t.Fatalf("second replay expected 1 re-registered item (/1) from buffer, got %d", n)
+	}
+	crController.SetContainerUnavailable(false)
+
+	waitFor(t, "Pod #3 full replay to drain", func() bool {
+		return QueueLength.Load() == 0 && !crController.IsRunningPendingRequestQueue.Load()
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if got := strings.Join(applied3, ","); got != "/1,/2,/3,/4" {
+		t.Fatalf("Pod #3 applied = %q, want \"/1,/2,/3,/4\"", got)
+	}
+}

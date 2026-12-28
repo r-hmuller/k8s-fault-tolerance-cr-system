@@ -47,11 +47,12 @@ func (b *BufferedRequest) ApplyOrder() uint64 {
 	return b.applyOrder.Load()
 }
 
-// isLate reports whether the request finished after its snapshot and has not
-// yet been covered by a later completed snapshot.
+// isLate reports whether the request finished after its snapshot (or during a
+// 2-phase snapshot's freeze-to-reply window) and has not yet been covered by a
+// later completed snapshot.
 func (b *BufferedRequest) isLate() bool {
 	v := b.lateEpoch.Load()
-	return v != 0 && v-1 == snapshotEpoch.Load()
+	return v != 0 && snapshotEpoch.Load() < v
 }
 
 // stateAt is THE definition of a request's lifecycle state, evaluated against a
@@ -124,6 +125,23 @@ var snapshotWatermark atomic.Uint64
 // snapshotEpoch counts completed snapshots (calls to
 // UpdateRequestsToSnapshoted). It only ever increases.
 var snapshotEpoch atomic.Uint64
+
+// pendingSnapshotWatermark records the LatestRequest frozen by an in-flight
+// 2-phase snapshot (between DumpFrozen and async Reply). Any request numbered
+// <= pendingSnapshotWatermark that finishes before Reply arrives may be absent
+// from the frozen memory image and is therefore marked late across that Reply.
+var pendingSnapshotWatermark atomic.Uint64
+
+// SetPendingSnapshotWatermark sets (or clears when 0) the latest request
+// sequence number captured by the currently active 2-phase snapshot.
+func SetPendingSnapshotWatermark(wm uint64) {
+	pendingSnapshotWatermark.Store(wm)
+}
+
+// GetPendingSnapshotWatermark returns the active 2-phase snapshot's frozen cut.
+func GetPendingSnapshotWatermark() uint64 {
+	return pendingSnapshotWatermark.Load()
+}
 
 // gcBlocked prevents ClearRequestsMap from removing buffered entries while a
 // restore reservation is active, ensuring requests needed for replay survive.
@@ -218,6 +236,11 @@ func UpdateRequestToProcessedWithOrder(number uint64, applyOrder uint64) {
 		}
 		if number <= snapshotWatermark.Load() {
 			bufferedReq.lateEpoch.Store(snapshotEpoch.Load() + 1)
+		} else if pendingWM := pendingSnapshotWatermark.Load(); pendingWM > 0 && number <= pendingWM {
+			// Request timed out draining during a 2-phase snapshot and finished
+			// after freeze but before the async Reply incremented snapshotEpoch.
+			// Keep it marked late across that Reply until the NEXT snapshot.
+			bufferedReq.lateEpoch.Store(snapshotEpoch.Load() + 2)
 		}
 		bufferedReq.state.Store(Processed)
 	}
@@ -402,5 +425,6 @@ func ResetRequestBufferForTest() {
 	bufferedCount.Store(0)
 	snapshotWatermark.Store(0)
 	snapshotEpoch.Store(0)
+	pendingSnapshotWatermark.Store(0)
 	gcBlocked.Store(false)
 }

@@ -127,6 +127,10 @@ func generateSnapshot(ctx context.Context, gen uint64) {
 		ContainerName:      config.GetTargetContainerName(),
 		LabelSelector:      config.GetTargetLabelSelector(),
 	}
+	// Mark the frozen watermark boundary before starting the 2-phase dump so
+	// any request still in flight after drain timeout that finishes between
+	// DumpFrozen and async Reply is tagged late across this snapshot's commit.
+	config.SetPendingSnapshotWatermark(snapshotRequest.LatestRequest)
 
 	log.Info().
 		Str("service", snapshotRequest.ServiceName).

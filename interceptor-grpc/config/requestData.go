@@ -12,6 +12,9 @@ type RequestData struct {
 	Query  string
 	Header http.Header
 	Body   []byte
+	// OriginalApplyOrder preserves the backend's recorded X-Apply-Order across
+	// replay re-registration so a subsequent mid-replay crash retains order.
+	OriginalApplyOrder uint64
 }
 
 // ApplyOrderHeader is the response header through which the backend reports

@@ -97,6 +97,14 @@ func parseRegistryRef(registryImage string, tlsVerify bool) (scheme, host, repo,
 	return scheme, host, repo, tag, nil
 }
 
+func resolveManifestDigest(headerDigest string, manifestBytes []byte) string {
+	if d := strings.TrimSpace(headerDigest); d != "" {
+		return d
+	}
+	sum := sha256.Sum256(manifestBytes)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
 func resolveUploadURL(baseScheme, baseHost, location string) (string, error) {
 	u, err := url.Parse(location)
 	if err != nil {
@@ -361,11 +369,7 @@ func publishCheckpointStreamingOCI(ctx context.Context, snapshotPath string, dat
 		return "", fmt.Errorf("registry manifest PUT returned %d: %s", mResp.StatusCode, string(mBody))
 	}
 
-	manifestDigest := strings.TrimSpace(mResp.Header.Get("Docker-Content-Digest"))
-	if manifestDigest == "" {
-		sum := sha256.Sum256(manifestBytes)
-		manifestDigest = "sha256:" + hex.EncodeToString(sum[:])
-	}
+	manifestDigest := resolveManifestDigest(mResp.Header.Get("Docker-Content-Digest"), manifestBytes)
 
 	log.Info().
 		Str("service", data.ServiceName).

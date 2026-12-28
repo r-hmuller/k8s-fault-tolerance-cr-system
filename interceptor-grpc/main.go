@@ -21,8 +21,9 @@ var ctx = context.Background()
 func main() {
 	config.VerifyEnvVars()
 
-	// Register the reprocess callback for recovery mechanism
+	// Register the reprocess callbacks for recovery mechanism
 	crController.RegisterReprocessCallback(interceptor.AddToQueueForReprocess)
+	crController.RegisterReprocessBatchCallback(interceptor.PrependToQueueForReprocess)
 	crController.RegisterDrainConnectionsCallback(interceptor.DrainConnections)
 
 	var wg sync.WaitGroup

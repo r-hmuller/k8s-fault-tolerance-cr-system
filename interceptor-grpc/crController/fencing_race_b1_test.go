@@ -311,67 +311,108 @@ func runFullProtocolSequence(t *testing.T, seq string, rep int) b1CaseResult {
 	}
 }
 
-// runAblationControl runs the critical S1 publish-vs-replay race under three
-// weakened variants to isolate why BOTH immutable digest pinning AND generation
-// fencing are necessary:
-//   - unprotected: mutable tag + no fence (loses ops 7..10 when restored G1 + late wm=10)
-//   - ablation_digest_only: immutable digest G1, but no fence (late Reply moves wm->10 -> loses 7..10)
-//   - ablation_fence_only: fences late Reply (wm stays 6), but mutable tag pulls G2 -> duplicates 7..10!
-func runAblationControl(variant string, rep int) b1CaseResult {
+// runAblationControl executes the critical S1 publish-vs-replay race DIRECTLY
+// against the production crController code path under three weakened variants
+// to isolate why BOTH immutable digest pinning AND generation fencing are
+// necessary:
+//   - unprotected: mutable tag + pinning/fence disabled in crController (loses 7..10)
+//   - ablation_digest_only: immutable digest G1, but fence/pinning disabled (late Reply moves wm->10 -> loses 7..10)
+//   - ablation_fence_only: production fence enabled (wm stays 6), but mutable tag pulls G2 -> duplicates 7..10!
+func runAblationControl(t *testing.T, variant string, rep int) b1CaseResult {
+	config.ResetRequestBufferForTest()
+	ResetRestoreStateForTest()
+	Metrics.StaleSnapshotCallbacks.Store(0)
+
+	srv := &server{}
+	ctx := context.Background()
 	oracle := newOracle()
 	expected := []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
-	for i := 1; i <= 6; i++ {
-		oracle.apply(i)
-	}
-	oracle.snapshot("sha256:G1")
-	oracle.publishTag("sha256:G1")
-	wm := uint64(6)
 
-	for i := 7; i <= 10; i++ {
-		oracle.apply(i)
+	recordAndApply := func(first, last int) {
+		for i := first; i <= last; i++ {
+			n := config.SaveRequestToBuffer(config.RequestData{Path: fmt.Sprint(i)})
+			if n != uint64(i) {
+				t.Fatalf("%s: unexpected seq %d want %d", variant, n, i)
+			}
+			oracle.apply(i)
+			config.UpdateRequestToProcessed(n)
+		}
 	}
-	oracle.snapshot("sha256:G2") // frozen, uploading asynchronously
+	reply := func(gen, wm uint64, status, digest string) {
+		if status == "completed" && digest != "" {
+			oracle.publishTag(digest)
+		}
+		_, err := srv.Reply(ctx, &pb.ReplySnapshotRequest{
+			SnapshotGeneration: gen,
+			SnapshotStatus:     status,
+			LatestRequest:      wm,
+			ImageDigest:        digest,
+		})
+		if err != nil {
+			t.Fatalf("%s: Reply error: %v", variant, err)
+		}
+	}
+
+	var replayedPaths []string
+	RegisterReprocessCallback(func(d config.RequestData) {
+		replayedPaths = append(replayedPaths, d.Path)
+		if v, err := strconv.Atoi(d.Path); err == nil {
+			oracle.apply(v)
+		}
+	})
+
+	// G1 committed at 6; requests 7..10 applied; G2 frozen and uploading asynchronously.
+	recordAndApply(1, 6)
+	BeginSnapshot(1)
+	oracle.snapshot("sha256:G1")
+	reply(1, 6, "completed", "sha256:G1")
+
+	recordAndApply(7, 10)
+	BeginSnapshot(2)
+	oracle.snapshot("sha256:G2")
+	_, _ = srv.DumpFrozen(ctx, &pb.DumpFrozenRequest{SnapshotGeneration: 2, Status: "frozen"})
 
 	var restoredImg string
-	var replayed []int
-	var stale uint64
+	var effectiveWM uint64
 
 	switch variant {
 	case "unprotected":
-		// Pod starts pulling mutable tag -> gets G1 before G2 finishes upload
+		// Disable both cut pinning and generation fencing in production crController.
+		SetProtocolAblationForTest(true, true)
+		_ = BeginRestore()
+		// Pod starts pulling mutable tag -> gets G1 before G2 finishes upload.
 		restoredImg = oracle.restoreMutableTag()
-		// Late Reply(G2, 10) arrives and advances watermark without fence
-		oracle.publishTag("sha256:G2")
-		wm = 10
-		// Proxy replays strictly above wm=10 -> 0 requests replayed!
-		for op := int(wm) + 1; op <= 10; op++ {
-			replayed = append(replayed, op)
-			oracle.apply(op)
-		}
+		// Late Reply(G2, 10) arrives and advances watermark to 10 (un-fenced).
+		reply(2, 10, "completed", "sha256:G2")
+		effectiveWM = config.GetSnapshotWatermark()
+		// ReplayBufferedRequests uses unpinned live watermark 10 -> 0 replays!
+		_ = ReplayBufferedRequests()
+
 	case "ablation_digest_only":
-		// Operator pins immutable digest G1, but proxy has no generation fence
-		restoredImg = "sha256:G1"
+		// Operator restores immutable digest G1, but proxy has pinning/fencing off.
+		SetProtocolAblationForTest(true, true)
+		res := BeginRestore()
+		restoredImg = res.ImageDigest
 		oracle.restoreDigest(restoredImg)
 		// Late Reply(G2, 10) advances watermark to 10 before replay runs -> loses 7..10!
-		oracle.publishTag("sha256:G2")
-		wm = 10
-		for op := int(wm) + 1; op <= 10; op++ {
-			replayed = append(replayed, op)
-			oracle.apply(op)
-		}
+		reply(2, 10, "completed", "sha256:G2")
+		effectiveWM = config.GetSnapshotWatermark()
+		_ = ReplayBufferedRequests()
+
 	case "ablation_fence_only":
-		// Proxy fences late Reply(G2, 10) so wm stays 6,
-		// BUT registry upload completes and updates mutable :latest tag before pull -> pulls G2!
-		oracle.publishTag("sha256:G2")
-		stale = 1
+		// Proxy keeps full production generation fence ON (wm stays 6),
+		// BUT registry upload completes on mutable :latest tag before Pod pull -> pulls G2!
+		SetProtocolAblationForTest(false, false)
+		res := BeginRestore()
+		// Late Reply(G2, 10) updates registry mutable tag, then proxy fences callback!
+		reply(2, 10, "completed", "sha256:G2")
+		effectiveWM = res.Watermark
 		restoredImg = oracle.restoreMutableTag() // pulls G2 (already has 1..10)
-		// Proxy replays 7..10 onto G2 -> duplicates 7..10!
-		for op := int(wm) + 1; op <= 10; op++ {
-			replayed = append(replayed, op)
-			oracle.apply(op)
-		}
+		// Production ReplayBufferedRequests replays 7..10 onto G2 -> duplicates 7..10!
+		_ = ReplayBufferedRequests()
 	}
 
+	ResetRestoreStateForTest()
 	lost, dup := diffOps(expected, oracle.applied)
 	held := reflect.DeepEqual(oracle.applied, expected) && len(lost) == 0 && len(dup) == 0
 	return b1CaseResult{
@@ -379,14 +420,14 @@ func runAblationControl(variant string, rep int) b1CaseResult {
 		Variant:         variant,
 		Rep:             rep,
 		RestoredImage:   restoredImg,
-		PinnedWatermark: wm,
-		ReplayedOps:     replayed,
+		PinnedWatermark: effectiveWM,
+		ReplayedOps:     parseReplayed(replayedPaths),
 		FinalAppliedOps: oracle.applied,
 		ExpectedOps:     expected,
 		LostOps:         lost,
 		DuplicateOps:    dup,
 		InvariantHeld:   held,
-		StaleCallbacks:  stale,
+		StaleCallbacks:  Metrics.StaleSnapshotCallbacks.Load(),
 	}
 }
 
@@ -422,12 +463,12 @@ func TestB1ProtocolRaceMatrix(t *testing.T) {
 		}
 	}
 
-	// Control + 2 ablations x 5 reps = 15 deterministic race-exposure runs
+	// Control + 2 ablations x 5 reps = 15 deterministic runs exercising real crController
 	controlFail := 0
 	controlTotal := 0
 	for _, variant := range []string{"unprotected", "ablation_digest_only", "ablation_fence_only"} {
 		for rep := 1; rep <= reps; rep++ {
-			r := runAblationControl(variant, rep)
+			r := runAblationControl(t, variant, rep)
 			results = append(results, r)
 			controlTotal++
 			if !r.InvariantHeld {

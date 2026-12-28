@@ -41,6 +41,8 @@ type StatsResponse struct {
 		LastArtifactSizeBytes  int64  `json:"last_artifact_size_bytes"`
 		StateRegressions       uint64 `json:"state_regressions"`
 		ReplayedRequests       uint64 `json:"replayed_requests"`
+		ReplayRetries          uint64 `json:"replay_retries"`
+		ReplayFailures         uint64 `json:"replay_failures"`
 		InFlightWaitTimeouts   uint64 `json:"in_flight_wait_timeouts"`
 		CanaryAdvanceOK        uint64 `json:"canary_advance_ok"`
 		CanaryAdvanceFailed    uint64 `json:"canary_advance_failed"`
@@ -81,6 +83,8 @@ func CollectStats() StatsResponse {
 	s.Counters.LastArtifactSizeBytes = m.LastArtifactSizeBytes.Load()
 	s.Counters.StateRegressions = m.StateRegressions.Load()
 	s.Counters.ReplayedRequests = m.ReplayedRequests.Load()
+	s.Counters.ReplayRetries = m.ReplayRetries.Load()
+	s.Counters.ReplayFailures = m.ReplayFailures.Load()
 	s.Counters.InFlightWaitTimeouts = m.InFlightWaitTimeouts.Load()
 	s.Counters.CanaryAdvanceOK = m.CanaryAdvanceOK.Load()
 	s.Counters.CanaryAdvanceFailed = m.CanaryAdvanceFailed.Load()

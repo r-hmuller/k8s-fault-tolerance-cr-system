@@ -19,6 +19,8 @@ var Metrics struct {
 	LastArtifactSizeBytes    atomic.Int64  // size in bytes of the latest checkpoint tar artifact
 	StateRegressions         atomic.Uint64 // canary detected a restore from an older checkpoint
 	ReplayedRequests         atomic.Uint64 // requests handed to the recovery queue
+	ReplayRetries            atomic.Uint64 // transient replay forwarding failures retried
+	ReplayFailures           atomic.Uint64 // replay requests that exhausted retries
 	InFlightWaitTimeouts     atomic.Uint64 // replay started with requests still in flight
 	CanaryAdvanceOK          atomic.Uint64 // canary advanced after snapshot freeze/completion
 	RejectedRequests         atomic.Uint64 // refused with 503 because the request buffer was full

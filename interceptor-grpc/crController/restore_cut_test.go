@@ -154,3 +154,61 @@ func TestStartupUnavailableDoesNotFenceSnapshots(t *testing.T) {
 		t.Fatalf("expected BeginRestore to pin sha256:G1/5, got %+v", res)
 	}
 }
+
+// TestTwoPhaseDrainTimeoutLateRequestSurvivesAsyncReply verifies that an
+// in-flight request which missed SNAPSHOT_DRAIN_TIMEOUT and finished between
+// DumpFrozen (freeze) and async Reply (publish) is retained as late across the
+// Reply and buffer GC rather than silently marked Snapshoted and lost.
+func TestTwoPhaseDrainTimeoutLateRequestSurvivesAsyncReply(t *testing.T) {
+	t.Setenv("CHECKPOINT_ENABLED", "true")
+	config.ResetRequestBufferForTest()
+	ResetRestoreStateForTest()
+	t.Cleanup(func() {
+		config.ResetRequestBufferForTest()
+		ResetRestoreStateForTest()
+	})
+
+	srv := &server{}
+	ctx := context.Background()
+
+	// Requests 1..5 finished before freeze; request 6 is still in-flight (Pending)
+	// when SNAPSHOT_DRAIN_TIMEOUT expires and snapshot G1 freezes at LatestRequest=6.
+	for i := 1; i <= 5; i++ {
+		n := config.SaveRequestToBuffer(config.RequestData{Path: fmt.Sprint(i)})
+		config.UpdateRequestToProcessed(n)
+	}
+	n6 := config.SaveRequestToBuffer(config.RequestData{Path: "6"})
+	if n6 != 6 {
+		t.Fatalf("expected seq 6, got %d", n6)
+	}
+
+	BeginSnapshot(1)
+	config.SetPendingSnapshotWatermark(6)
+	if _, err := srv.DumpFrozen(ctx, &pb.DumpFrozenRequest{SnapshotGeneration: 1, Status: "frozen", LatestRequest: 6}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Request 6 finishes AFTER freeze but BEFORE async Reply(G1, 6) arrives!
+	config.UpdateRequestToProcessed(6)
+
+	// Async Reply(G1, 6) arrives 200s later and commits watermark=6.
+	if _, err := srv.Reply(ctx, &pb.ReplySnapshotRequest{
+		SnapshotGeneration: 1,
+		SnapshotStatus:     "completed",
+		LatestRequest:      6,
+		ImageDigest:        "sha256:G1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Buffer GC must collect 1..5 but MUST NOT collect late request 6.
+	config.RunBufferGCOnceForTest()
+
+	var queued []string
+	RegisterReprocessCallback(func(d config.RequestData) { queued = append(queued, d.Path) })
+	_ = BeginRestore()
+	n := ReplayBufferedRequests()
+	if n != 1 || fmt.Sprint(queued) != "[6]" {
+		t.Fatalf("expected late request [6] to survive async Reply and GC, got n=%d queued=%v", n, queued)
+	}
+}
