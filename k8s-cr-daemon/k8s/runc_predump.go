@@ -786,6 +786,12 @@ func publishRuncIncrementalStreamingOCI(ctx context.Context, leafDir string, dat
 		finishRuncPublishAndMaybeRotate(st, leafDir, streamedLayerSize)
 	}()
 
+	if config.GetTier1LocalEnable() {
+		digest, layerSize, err := publishTwoLevelRuncOCI(ctx, leafDir, data)
+		streamedLayerSize = layerSize
+		return digest, layerSize, err
+	}
+
 	registryServer := config.GetRegistryURL()
 	if registryServer == "" {
 		registryServer = strings.TrimRight(strings.TrimSpace(data.RegistryName), "/")

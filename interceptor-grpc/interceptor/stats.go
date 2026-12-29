@@ -21,6 +21,8 @@ type StatsResponse struct {
 		SnapshotWatermark    uint64 `json:"snapshot_watermark"`
 		SnapshotEpoch        uint64 `json:"snapshot_epoch"`
 		LatestSnapshotDigest string `json:"latest_snapshot_digest,omitempty"`
+		LatestLocalImage     string `json:"latest_local_image,omitempty"`
+		LatestLocalWatermark uint64 `json:"latest_local_watermark,omitempty"`
 	} `json:"buffer"`
 	QueueLength uint32 `json:"queue_length"`
 	State       struct {
@@ -36,6 +38,8 @@ type StatsResponse struct {
 		SnapshotsCompleted     uint64 `json:"snapshots_completed"`
 		SnapshotsFailed        uint64 `json:"snapshots_failed"`
 		StaleSnapshotCallbacks uint64 `json:"stale_snapshot_callbacks"`
+		Tier1LocalCommits      uint64 `json:"tier1_local_commits"`
+		LastTier1CommitMs      int64  `json:"last_tier1_commit_ms"`
 		LastFreezeDurationMs   int64  `json:"last_freeze_duration_ms"`
 		LastPublishDurationMs  int64  `json:"last_publish_duration_ms"`
 		LastArtifactSizeBytes  int64  `json:"last_artifact_size_bytes"`
@@ -63,6 +67,8 @@ func CollectStats() StatsResponse {
 	s.Buffer.SnapshotWatermark = config.GetSnapshotWatermark()
 	s.Buffer.SnapshotEpoch = config.GetSnapshotEpoch()
 	s.Buffer.LatestSnapshotDigest = crController.GetLatestSnapshotDigest()
+	s.Buffer.LatestLocalImage = crController.GetLatestLocalImage()
+	s.Buffer.LatestLocalWatermark = crController.GetLatestLocalWatermark()
 
 	s.QueueLength = QueueLength.Load()
 
@@ -78,6 +84,8 @@ func CollectStats() StatsResponse {
 	s.Counters.SnapshotsCompleted = m.SnapshotsCompleted.Load()
 	s.Counters.SnapshotsFailed = m.SnapshotsFailed.Load()
 	s.Counters.StaleSnapshotCallbacks = m.StaleSnapshotCallbacks.Load()
+	s.Counters.Tier1LocalCommits = m.Tier1LocalCommits.Load()
+	s.Counters.LastTier1CommitMs = m.LastTier1CommitMs.Load()
 	s.Counters.LastFreezeDurationMs = m.LastFreezeDurationMs.Load()
 	s.Counters.LastPublishDurationMs = m.LastPublishDurationMs.Load()
 	s.Counters.LastArtifactSizeBytes = m.LastArtifactSizeBytes.Load()

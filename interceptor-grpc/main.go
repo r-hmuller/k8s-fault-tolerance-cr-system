@@ -56,6 +56,7 @@ func startListener() {
 	router.PathPrefix("/_internal/pod/restart/start").HandlerFunc(crController.PodBeganRestarting)
 	router.PathPrefix("/_internal/pod/restart/end").HandlerFunc(crController.PodEndedRestarting)
 	router.Path("/_internal/begin_restore").HandlerFunc(crController.BeginRestoreHandler)
+	router.Path("/_internal/commit_local").HandlerFunc(crController.CommitLocalHandler)
 	router.Path("/_internal/stats").HandlerFunc(interceptor.StatsHandler)
 	router.PathPrefix("/").HandlerFunc(interceptor.Handler)
 

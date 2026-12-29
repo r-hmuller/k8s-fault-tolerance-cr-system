@@ -200,3 +200,25 @@ func GetMaxRuncChainWasteBytes() int64 {
 	}
 	return v
 }
+
+// GetTier1LocalEnable enables two-level publishing: alongside the remote OCI
+// registry (Tier-2), k8s-cr-daemon commits the flattened checkpoint into local
+// containers-storage (Tier-1 NVMe) and notifies interceptor-grpc via HTTP.
+func GetTier1LocalEnable() bool {
+	v, err := strconv.ParseBool(strings.TrimSpace(os.Getenv("CR_DAEMON_TIER1_LOCAL_ENABLE")))
+	if err != nil {
+		return false
+	}
+	return v
+}
+
+// GetInterceptorHTTPURL returns the base HTTP URL of interceptor-grpc
+// (e.g. http://10.10.1.10:30080) used for Tier-1 /_internal/commit_local notifications.
+func GetInterceptorHTTPURL() string {
+	return strings.TrimRight(strings.TrimSpace(os.Getenv("CR_DAEMON_INTERCEPTOR_HTTP_URL")), "/")
+}
+
+// GetNodeName returns the explicit Kubernetes node name override, if set.
+func GetNodeName() string {
+	return strings.TrimSpace(os.Getenv("CR_DAEMON_NODE_NAME"))
+}

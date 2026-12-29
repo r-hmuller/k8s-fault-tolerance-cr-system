@@ -14,6 +14,8 @@ var Metrics struct {
 	SnapshotsCompleted       atomic.Uint64 // Reply "completed" / "published" (artifact durable)
 	SnapshotsFailed          atomic.Uint64 // DumpFrozen or Reply failure
 	StaleSnapshotCallbacks   atomic.Uint64 // DumpFrozen or Reply ignored due to mismatched generation
+	Tier1LocalCommits        atomic.Uint64 // Tier-1 local NVMe commits accepted before/with Tier-2
+	LastTier1CommitMs        atomic.Int64  // duration of the latest Tier-1 local NVMe commit in ms
 	LastFreezeDurationMs     atomic.Int64  // duration of the latest CRIU freeze in milliseconds
 	LastPublishDurationMs    atomic.Int64  // duration of the latest OCI build+push in milliseconds
 	LastArtifactSizeBytes    atomic.Int64  // size in bytes of the latest checkpoint tar artifact

@@ -34,6 +34,9 @@ type RestoreReservation struct {
 	Watermark    uint64 `json:"watermark"`
 	Generation   uint64 `json:"generation"`
 	UseBaseImage bool   `json:"use_base_image"`
+	LocalImage   string `json:"local_image,omitempty"`
+	LocalNode    string `json:"local_node,omitempty"`
+	Tier         string `json:"tier,omitempty"`
 }
 
 // CheckpointWorkloadSpec defines the desired state of a checkpoint-protected
@@ -63,8 +66,10 @@ type CheckpointWorkloadStatus struct {
 	Phase                       string              `json:"phase,omitempty"`
 	ActivePodName               string              `json:"activePodName,omitempty"`
 	ActivePodUID                string              `json:"activePodUID,omitempty"`
+	LastActiveNode              string              `json:"lastActiveNode,omitempty"`
 	RestoreCount                int64               `json:"restoreCount,omitempty"`
 	UsedCheckpointOnLastRestore bool                `json:"usedCheckpointOnLastRestore,omitempty"`
+	LastRestoredTier            string              `json:"lastRestoredTier,omitempty"`
 	LastRestoredDigest          string              `json:"lastRestoredDigest,omitempty"`
 	LastRestoredImage           string              `json:"lastRestoredImage,omitempty"`
 	LastRestoredWatermark       uint64              `json:"lastRestoredWatermark,omitempty"`

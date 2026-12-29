@@ -208,6 +208,7 @@ func GetPodByName(ctx context.Context, snapshotRequest entity.SnapshotRequest) (
 		Namespace:          pod.Namespace,
 		PodName:            pod.Name,
 		PodUID:             string(pod.UID),
+		NodeName:           pod.Spec.NodeName,
 		ContainerName:      containerName,
 		ContainerID:        containerID,
 		ContainerStartedAt: containerStartedAt,
@@ -215,6 +216,8 @@ func GetPodByName(ctx context.Context, snapshotRequest entity.SnapshotRequest) (
 		RegistryName:       snapshotRequest.RegistryName,
 		ContainerImage:     containerImage,
 		ContainerImageID:   containerImageID,
+		SnapshotGeneration: snapshotRequest.SnapshotGeneration,
+		LatestRequest:      snapshotRequest.LatestRequest,
 	}, nil
 }
 

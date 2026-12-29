@@ -69,8 +69,8 @@ func CloseForSnapshot() {
 // reservation is cleared so subsequent snapshots commit normally.
 func SetContainerUnavailable(unavailable bool) {
 	if unavailable {
-		if GetLatestSnapshotDigest() != "" || config.GetSnapshotWatermark() > 0 {
-			ensureRestoreReservationLocked(false)
+		if GetLatestSnapshotDigest() != "" || GetLatestLocalImage() != "" || config.GetSnapshotWatermark() > 0 {
+			ensureRestoreReservationLocked(false, "")
 		}
 	} else {
 		clearRestoreReservationLocked()
@@ -110,16 +110,31 @@ var activeSnapshotGen atomic.Uint64
 var canaryHookRanForCurrent atomic.Bool
 var latestSnapshotDigest atomic.Value // stores string
 
-// RestoreReservation pins an immutable checkpoint (digest, watermark, generation)
-// chosen at the start of recovery so that an in-flight async Reply from a newer
-// pre-crash snapshot can never advance the replay cut or trigger buffer GC.
+// RestoreReservation pins an immutable checkpoint (digest/local image, watermark,
+// generation, tier) chosen at the start of recovery so that an in-flight async
+// Reply or CommitLocal from a newer pre-crash snapshot can never advance the
+// replay cut or trigger buffer GC.
 type RestoreReservation struct {
-	Active       bool   `json:"active"`
-	RestoreID    uint64 `json:"restore_id"`
-	ImageDigest  string `json:"image_digest"`
-	Watermark    uint64 `json:"watermark"`
-	Generation   uint64 `json:"generation"`
-	UseBaseImage bool   `json:"use_base_image"`
+	Active          bool   `json:"active"`
+	RestoreID       uint64 `json:"restore_id"`
+	ImageDigest     string `json:"image_digest"`
+	Watermark       uint64 `json:"watermark"`
+	Generation      uint64 `json:"generation"`
+	UseBaseImage    bool   `json:"use_base_image"`
+	LocalImage      string `json:"local_image,omitempty"`
+	LocalNode       string `json:"local_node,omitempty"`
+	Tier            string `json:"tier,omitempty"`
+	operatorClaimed bool
+}
+
+// LocalCommitRequest is posted by k8s-cr-daemon to POST /_internal/commit_local
+// when a Tier-1 local NVMe OCI checkpoint image is committed in containers-storage.
+type LocalCommitRequest struct {
+	Generation       uint64 `json:"generation"`
+	Watermark        uint64 `json:"watermark"`
+	LocalImage       string `json:"local_image"`
+	LocalNode        string `json:"local_node"`
+	CommitDurationMs int64  `json:"commit_duration_ms"`
 }
 
 var (
@@ -130,12 +145,31 @@ var (
 	fencedMaxGen       uint64
 	digestToWatermark  = make(map[string]uint64)
 
+	latestLocalImage string
+	latestLocalNode  string
+	latestLocalWM    uint64
+	latestLocalGen   uint64
+
 	// Test-only ablation toggles used by B1 protocol verification to exercise
 	// weakened variants directly against the production crController code path.
 	// Always false in production; cleared by ResetRestoreStateForTest.
 	disableDigestPinningForTest   atomic.Bool
 	disableGenerationFenceForTest atomic.Bool
 )
+
+// GetLatestLocalImage returns the latest committed Tier-1 local NVMe image reference.
+func GetLatestLocalImage() string {
+	restoreMu.Lock()
+	defer restoreMu.Unlock()
+	return latestLocalImage
+}
+
+// GetLatestLocalWatermark returns the request watermark of the latest Tier-1 local commit.
+func GetLatestLocalWatermark() uint64 {
+	restoreMu.Lock()
+	defer restoreMu.Unlock()
+	return latestLocalWM
+}
 
 // SetProtocolAblationForTest toggles digest-cut pinning and/or generation
 // fencing inside crController for deterministic ablation testing only.
@@ -144,7 +178,7 @@ func SetProtocolAblationForTest(disablePinning, disableFence bool) {
 	disableGenerationFenceForTest.Store(disableFence)
 }
 
-func ensureRestoreReservationLocked(raiseFence bool) RestoreReservation {
+func ensureRestoreReservationLocked(raiseFence bool, targetNode string) RestoreReservation {
 	restoreMu.Lock()
 	defer restoreMu.Unlock()
 	if raiseFence {
@@ -152,26 +186,63 @@ func ensureRestoreReservationLocked(raiseFence bool) RestoreReservation {
 			fencedMaxGen = curGen
 		}
 	}
-	if activeRestore.Active {
+	if activeRestore.Active && (!raiseFence || activeRestore.operatorClaimed) {
 		return activeRestore
 	}
-	restoreSeq++
+	if !activeRestore.Active {
+		restoreSeq++
+		config.SetBufferGCBlocked(true)
+	}
 	digest := GetLatestSnapshotDigest()
-	wm := config.GetSnapshotWatermark()
+	remoteWM := config.GetSnapshotWatermark()
 	if digest != "" {
 		if mapped, ok := digestToWatermark[digest]; ok {
-			wm = mapped
+			remoteWM = mapped
 		}
 	}
-	activeRestore = RestoreReservation{
-		Active:       true,
-		RestoreID:    restoreSeq,
-		ImageDigest:  digest,
-		Watermark:    wm,
-		Generation:   latestCommittedGen,
-		UseBaseImage: digest == "" || wm == 0,
+
+	tier1Eligible := targetNode != "" &&
+		latestLocalImage != "" &&
+		latestLocalNode == targetNode &&
+		latestLocalWM > 0 &&
+		latestLocalWM >= remoteWM
+
+	if tier1Eligible {
+		activeRestore = RestoreReservation{
+			Active:          true,
+			RestoreID:       restoreSeq,
+			ImageDigest:     digest,
+			Watermark:       latestLocalWM,
+			Generation:      latestLocalGen,
+			UseBaseImage:    false,
+			LocalImage:      latestLocalImage,
+			LocalNode:       latestLocalNode,
+			Tier:            "tier1-local",
+			operatorClaimed: raiseFence,
+		}
+	} else if digest != "" && remoteWM > 0 {
+		activeRestore = RestoreReservation{
+			Active:          true,
+			RestoreID:       restoreSeq,
+			ImageDigest:     digest,
+			Watermark:       remoteWM,
+			Generation:      latestCommittedGen,
+			UseBaseImage:    false,
+			Tier:            "tier2-remote",
+			operatorClaimed: raiseFence,
+		}
+	} else {
+		activeRestore = RestoreReservation{
+			Active:          true,
+			RestoreID:       restoreSeq,
+			ImageDigest:     digest,
+			Watermark:       0,
+			Generation:      latestCommittedGen,
+			UseBaseImage:    true,
+			Tier:            "base",
+			operatorClaimed: raiseFence,
+		}
 	}
-	config.SetBufferGCBlocked(true)
 	return activeRestore
 }
 
@@ -185,13 +256,18 @@ func clearRestoreReservationLocked() {
 }
 
 // BeginRestore atomically reserves the currently committed immutable checkpoint
-// digest and watermark, closes traffic admission, blocks buffer GC, and returns
-// the reservation to the orchestrator before the replacement Pod is created.
-// Note: we set CanaryVerdictPending + IsContainerUnavailable (NOT IsRestoringSnapshot)
-// so that heartbeat's K8sPodDetector loop stays active to observe the replacement Pod UID,
-// execute ReplayBufferedRequests() with the pinned cut, and then reopen traffic.
+// digest and watermark (Tier-2 / node-agnostic), closes traffic admission,
+// blocks buffer GC, and returns the reservation before Pod recreation.
 func BeginRestore() RestoreReservation {
-	res := ensureRestoreReservationLocked(true)
+	return BeginRestoreForNode("")
+}
+
+// BeginRestoreForNode atomically reserves the best durable checkpoint for
+// targetNode: Tier-1 local NVMe when targetNode matches the surviving node with
+// a committed local checkpoint (>= remote watermark), or Tier-2 remote @sha256
+// digest otherwise (preserving W_replay = W(d) across both tiers).
+func BeginRestoreForNode(targetNode string) RestoreReservation {
+	res := ensureRestoreReservationLocked(true, targetNode)
 	CanaryVerdictPending.Store(true)
 	TrafficGate.Mutate(func() {
 		IsContainerUnavailable.Store(true)
@@ -199,12 +275,82 @@ func BeginRestore() RestoreReservation {
 	DrainConnections()
 	log.Info().
 		Uint64("restore_id", res.RestoreID).
+		Str("tier", res.Tier).
+		Str("local_image", res.LocalImage).
+		Str("local_node", res.LocalNode).
+		Str("target_node", targetNode).
 		Str("image_digest", res.ImageDigest).
 		Uint64("watermark", res.Watermark).
 		Uint64("generation", res.Generation).
 		Bool("use_base_image", res.UseBaseImage).
-		Msg("BeginRestore: pinned immutable checkpoint reservation and fenced late Reply callbacks")
+		Msg("BeginRestore: pinned immutable checkpoint reservation and fenced late callbacks")
 	return res
+}
+
+// CommitLocalTier1 records a Tier-1 local NVMe checkpoint commit under the same
+// generation fence as Reply without advancing Tier-2 replay-buffer GC.
+func CommitLocalTier1(req LocalCommitRequest) bool {
+	if req.LocalImage == "" || req.LocalNode == "" {
+		return false
+	}
+	if isStaleGeneration(req.Generation) {
+		Metrics.StaleSnapshotCallbacks.Add(1)
+		log.Warn().
+			Uint64("received_generation", req.Generation).
+			Uint64("active_generation", activeSnapshotGen.Load()).
+			Msg("Ignoring stale Tier-1 CommitLocal callback")
+		return false
+	}
+
+	restoreMu.Lock()
+	defer restoreMu.Unlock()
+	preCrashGen := req.Generation != 0 && req.Generation <= fencedMaxGen
+	fenced := !disableGenerationFenceForTest.Load() && (preCrashGen || activeRestore.Active || IsContainerUnavailable.Load() || IsRestoringSnapshot.Load())
+	if fenced {
+		Metrics.StaleSnapshotCallbacks.Add(1)
+		log.Warn().
+			Uint64("generation", req.Generation).
+			Uint64("fenced_max_gen", fencedMaxGen).
+			Uint64("late_watermark", req.Watermark).
+			Str("local_image", req.LocalImage).
+			Msg("Fenced late Tier-1 CommitLocal from pre-crash/active-restore cycle")
+		return false
+	}
+
+	if req.Generation >= latestLocalGen || req.Watermark >= latestLocalWM {
+		latestLocalImage = req.LocalImage
+		latestLocalNode = req.LocalNode
+		latestLocalWM = req.Watermark
+		latestLocalGen = req.Generation
+	}
+	Metrics.Tier1LocalCommits.Add(1)
+	if req.CommitDurationMs > 0 {
+		Metrics.LastTier1CommitMs.Store(req.CommitDurationMs)
+	}
+	log.Info().
+		Uint64("generation", req.Generation).
+		Uint64("watermark", req.Watermark).
+		Str("local_image", req.LocalImage).
+		Str("local_node", req.LocalNode).
+		Int64("commit_duration_ms", req.CommitDurationMs).
+		Msg("Committed Tier-1 local NVMe checkpoint (replay buffer GC remains pinned to Tier-2)")
+	return true
+}
+
+// CommitLocalHandler exposes CommitLocalTier1 over HTTP (POST /_internal/commit_local).
+func CommitLocalHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req LocalCommitRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	committed := CommitLocalTier1(req)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]bool{"committed": committed})
 }
 
 // ResetRestoreStateForTest clears restore reservation and fencing state between unit tests.
@@ -216,6 +362,10 @@ func ResetRestoreStateForTest() {
 	latestCommittedGen = 0
 	fencedMaxGen = 0
 	digestToWatermark = make(map[string]uint64)
+	latestLocalImage = ""
+	latestLocalNode = ""
+	latestLocalWM = 0
+	latestLocalGen = 0
 	latestSnapshotDigest.Store("")
 	activeSnapshotGen.Store(0)
 	CanaryVerdictPending.Store(false)
@@ -225,6 +375,8 @@ func ResetRestoreStateForTest() {
 	IsPublishingSnapshot.Store(false)
 	disableDigestPinningForTest.Store(false)
 	disableGenerationFenceForTest.Store(false)
+	Metrics.Tier1LocalCommits.Store(0)
+	Metrics.LastTier1CommitMs.Store(0)
 	config.SetPendingSnapshotWatermark(0)
 	config.SetBufferGCBlocked(false)
 }
@@ -236,10 +388,14 @@ func GetActiveRestoreReservation() RestoreReservation {
 	return activeRestore
 }
 
-// BeginRestoreHandler exposes BeginRestore over HTTP (POST /_internal/begin_restore)
-// so external recovery orchestrators obtain an immutable @sha256 digest before pull.
-func BeginRestoreHandler(w http.ResponseWriter, _ *http.Request) {
-	res := BeginRestore()
+// BeginRestoreHandler exposes BeginRestoreForNode over HTTP (POST /_internal/begin_restore?node=<name>)
+// so external recovery orchestrators obtain an immutable checkpoint reservation before restore.
+func BeginRestoreHandler(w http.ResponseWriter, r *http.Request) {
+	targetNode := ""
+	if r != nil && r.URL != nil {
+		targetNode = r.URL.Query().Get("node")
+	}
+	res := BeginRestoreForNode(targetNode)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(res)
 }

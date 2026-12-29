@@ -293,3 +293,104 @@ func TestOperatorRecoversRestoreCountAfterStatusConflict(t *testing.T) {
 		t.Fatalf("expected llama-server-2 after second crash, got %v", err)
 	}
 }
+
+func TestTier1LocalSelectionAndNodeNotReadyFallback(t *testing.T) {
+	var seenNodes []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		node := r.URL.Query().Get("node")
+		seenNodes = append(seenNodes, node)
+		if node == "worker1" {
+			_ = json.NewEncoder(w).Encode(types.RestoreReservation{
+				Active:       true,
+				RestoreID:    1,
+				Tier:         "tier1-local",
+				LocalImage:   "localhost/cr-local-llama-server:gen-2",
+				LocalNode:    "worker1",
+				ImageDigest:  "sha256:tier2gen1",
+				Watermark:    10,
+				Generation:   2,
+				UseBaseImage: false,
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(types.RestoreReservation{
+			Active:       true,
+			RestoreID:    2,
+			Tier:         "tier2-remote",
+			ImageDigest:  "sha256:tier2gen1",
+			Watermark:    6,
+			Generation:   1,
+			UseBaseImage: false,
+		})
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	cr := makeTestCR("llama-server", srv.URL, true)
+	_ = unstructured.SetNestedField(cr.Object, "worker1", "spec", "template", "spec", "nodeName")
+	rec, kube, dyn := newTestHarness(t, cr)
+
+	// Mark worker1 as Ready -> Tier-1 local NVMe must be selected with PullNever.
+	_, _ = kube.CoreV1().Nodes().Create(ctx, &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker1"},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}, metav1.CreateOptions{})
+
+	_, _ = rec.Reconcile(ctx, "default", "llama-server")
+	pod0, _ := kube.CoreV1().Pods("default").Get(ctx, "llama-server-0", metav1.GetOptions{})
+	pod0.UID = "pod-uid-0"
+	pod0.Status.Phase = corev1.PodRunning
+	_, _ = kube.CoreV1().Pods("default").Update(ctx, pod0, metav1.UpdateOptions{})
+	_, _ = rec.Reconcile(ctx, "default", "llama-server")
+
+	_ = kube.CoreV1().Pods("default").Delete(ctx, "llama-server-0", metav1.DeleteOptions{})
+	if _, err := rec.Reconcile(ctx, "default", "llama-server"); err != nil {
+		t.Fatalf("tier-1 reconcile failed: %v", err)
+	}
+	pod1, err := kube.CoreV1().Pods("default").Get(ctx, "llama-server-1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("expected llama-server-1: %v", err)
+	}
+	if pod1.Spec.Containers[0].Image != "localhost/cr-local-llama-server:gen-2" ||
+		pod1.Spec.Containers[0].ImagePullPolicy != corev1.PullNever ||
+		len(pod1.Spec.Containers[0].Args) != 0 ||
+		pod1.Annotations[annRestoreTier] != "tier1-local" {
+		t.Fatalf("unexpected Tier-1 replacement pod: img=%s pull=%s args=%v tier=%s",
+			pod1.Spec.Containers[0].Image, pod1.Spec.Containers[0].ImagePullPolicy, pod1.Spec.Containers[0].Args, pod1.Annotations[annRestoreTier])
+	}
+
+	// Mark llama-server-1 running with UID (as kubelet does in production) before simulating second failure.
+	pod1.UID = "pod-uid-1"
+	pod1.Status.Phase = corev1.PodRunning
+	pod1.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	_, _ = kube.CoreV1().Pods("default").Update(ctx, pod1, metav1.UpdateOptions{})
+	_, _ = rec.Reconcile(ctx, "default", "llama-server")
+
+	// Simulate worker1 becoming NotReady -> operator passes empty node -> Tier-2 remote fallback.
+	nodeObj, _ := kube.CoreV1().Nodes().Get(ctx, "worker1", metav1.GetOptions{})
+	nodeObj.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
+	_, _ = kube.CoreV1().Nodes().Update(ctx, nodeObj, metav1.UpdateOptions{})
+
+	_ = kube.CoreV1().Pods("default").Delete(ctx, "llama-server-1", metav1.DeleteOptions{})
+	if _, err := rec.Reconcile(ctx, "default", "llama-server"); err != nil {
+		t.Fatalf("tier-2 fallback reconcile failed: %v", err)
+	}
+	pod2, err := kube.CoreV1().Pods("default").Get(ctx, "llama-server-2", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("expected llama-server-2: %v", err)
+	}
+	if pod2.Spec.Containers[0].Image != "10.10.1.20:5000/llama-server@sha256:tier2gen1" ||
+		pod2.Annotations[annRestoreTier] != "tier2-remote" {
+		t.Fatalf("unexpected Tier-2 fallback pod: img=%s tier=%s", pod2.Spec.Containers[0].Image, pod2.Annotations[annRestoreTier])
+	}
+	if len(seenNodes) != 2 || seenNodes[0] != "worker1" || seenNodes[1] != "" {
+		t.Fatalf("unexpected BeginRestore node query sequence: %v", seenNodes)
+	}
+	u, _ := dyn.Resource(types.GVR).Namespace("default").Get(ctx, "llama-server", metav1.GetOptions{})
+	st, _ := unstructuredToWorkload(u)
+	if st.Status.LastRestoredTier != "tier2-remote" || st.Status.LastRestoredWatermark != 6 {
+		t.Fatalf("unexpected status after Tier-2 fallback: %+v", st.Status)
+	}
+}

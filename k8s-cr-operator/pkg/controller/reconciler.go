@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -75,29 +76,48 @@ func (r *Reconciler) updateStatus(ctx context.Context, u *unstructured.Unstructu
 	return err
 }
 
-func (r *Reconciler) callBeginRestore(ctx context.Context, interceptorURL string) (types.RestoreReservation, error) {
-	url := strings.TrimRight(strings.TrimSpace(interceptorURL), "/") + "/_internal/begin_restore"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
+func (r *Reconciler) callBeginRestore(ctx context.Context, interceptorURL, targetNode string) (types.RestoreReservation, error) {
+	reqURL := strings.TrimRight(strings.TrimSpace(interceptorURL), "/") + "/_internal/begin_restore"
+	if strings.TrimSpace(targetNode) != "" {
+		reqURL += "?node=" + url.QueryEscape(strings.TrimSpace(targetNode))
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, nil)
 	if err != nil {
 		return types.RestoreReservation{}, err
 	}
 	resp, err := r.HTTPClient.Do(req)
 	if err != nil {
-		return types.RestoreReservation{}, fmt.Errorf("POST %s: %w", url, err)
+		return types.RestoreReservation{}, fmt.Errorf("POST %s: %w", reqURL, err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return types.RestoreReservation{}, fmt.Errorf("read %s response: %w", url, err)
+		return types.RestoreReservation{}, fmt.Errorf("read %s response: %w", reqURL, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return types.RestoreReservation{}, fmt.Errorf("POST %s returned HTTP %d: %s", url, resp.StatusCode, strings.TrimSpace(string(body)))
+		return types.RestoreReservation{}, fmt.Errorf("POST %s returned HTTP %d: %s", reqURL, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var res types.RestoreReservation
 	if err := json.Unmarshal(body, &res); err != nil {
 		return types.RestoreReservation{}, fmt.Errorf("decode BeginRestore JSON (%s): %w", string(body), err)
 	}
 	return res, nil
+}
+
+func (r *Reconciler) isNodeReady(ctx context.Context, nodeName string) bool {
+	if strings.TrimSpace(nodeName) == "" {
+		return false
+	}
+	node, err := r.KubeClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	if err != nil {
+		return false
+	}
+	for _, cond := range node.Status.Conditions {
+		if cond.Type == corev1.NodeReady && cond.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
 }
 
 func isOwnedBy(pod *corev1.Pod, cw *types.CheckpointWorkload) bool {
@@ -134,9 +154,10 @@ func isPodDead(pod *corev1.Pod) bool {
 }
 
 const (
-	annRestoreGen       = "cr.ufsc.br/restore-gen"
-	annUsedCheckpoint   = "cr.ufsc.br/used-checkpoint"
-	annRestoredDigest   = "cr.ufsc.br/restored-digest"
+	annRestoreGen        = "cr.ufsc.br/restore-gen"
+	annUsedCheckpoint    = "cr.ufsc.br/used-checkpoint"
+	annRestoreTier       = "cr.ufsc.br/restore-tier"
+	annRestoredDigest    = "cr.ufsc.br/restored-digest"
 	annRestoredWatermark = "cr.ufsc.br/restored-watermark"
 )
 
@@ -264,16 +285,21 @@ func (r *Reconciler) Reconcile(ctx context.Context, namespace, name string) (tim
 			newPhase = "Starting"
 		}
 		st := cw.Status
-		statusDirty := st.ActivePodUID != string(activePod.UID) || st.ActivePodName != activePod.Name || st.Phase != newPhase
+		activeNode := activePod.Spec.NodeName
+		statusDirty := st.ActivePodUID != string(activePod.UID) || st.ActivePodName != activePod.Name || st.Phase != newPhase || (activeNode != "" && st.LastActiveNode != activeNode)
 		st.Phase = newPhase
 		st.ActivePodName = activePod.Name
 		st.ActivePodUID = string(activePod.UID)
+		if activeNode != "" {
+			st.LastActiveNode = activeNode
+		}
 		st.LastError = ""
 
 		if genStr := activePod.Annotations[annRestoreGen]; genStr != "" {
 			if podGen, perr := strconv.ParseInt(genStr, 10, 64); perr == nil && podGen > st.RestoreCount {
 				st.RestoreCount = podGen
 				st.UsedCheckpointOnLastRestore = activePod.Annotations[annUsedCheckpoint] == "true"
+				st.LastRestoredTier = activePod.Annotations[annRestoreTier]
 				st.LastRestoredDigest = activePod.Annotations[annRestoredDigest]
 				if wm, werr := strconv.ParseUint(activePod.Annotations[annRestoredWatermark], 10, 64); werr == nil {
 					st.LastRestoredWatermark = wm
@@ -324,8 +350,18 @@ func (r *Reconciler) Reconcile(ctx context.Context, namespace, name string) (tim
 	}
 
 	// Case 3: Failure / Deletion / Eviction detected!
-	// Step 3a: Immediately reserve immutable checkpoint digest & fence late Replies.
-	res, err := r.callBeginRestore(ctx, cw.Spec.InterceptorURL)
+	// Step 3a: Check if the target node is Ready (Tier-1 local NVMe eligible) and
+	// atomically reserve the pinned checkpoint & fence late callbacks.
+	candidateNode := strings.TrimSpace(cw.Spec.Template.Spec.NodeName)
+	if candidateNode == "" {
+		candidateNode = strings.TrimSpace(cw.Status.LastActiveNode)
+	}
+	targetNode := ""
+	if candidateNode != "" && r.isNodeReady(ctx, candidateNode) {
+		targetNode = candidateNode
+	}
+
+	res, err := r.callBeginRestore(ctx, cw.Spec.InterceptorURL, targetNode)
 	if err != nil {
 		log.Error().Err(err).Str("workload", cw.Name).Msg("BeginRestore call failed; will retry")
 		st := cw.Status
@@ -363,16 +399,26 @@ func (r *Reconciler) Reconcile(ctx context.Context, namespace, name string) (tim
 		}
 	}
 
-	// Step 3c: Select immutable @sha256 checkpoint image or base image fallback.
+	// Step 3c: Select Tier-1 local NVMe image, Tier-2 immutable @sha256 digest,
+	// or base image fallback.
 	usedCkpt := false
 	chosenImage := cw.Spec.BaseImage
 	pullPolicy := corev1.PullIfNotPresent
 	stripArgs := false
-	if !res.UseBaseImage && res.ImageDigest != "" && res.Watermark > 0 {
+	tier := res.Tier
+	if !res.UseBaseImage && res.Tier == "tier1-local" && res.LocalImage != "" && res.Watermark > 0 {
 		usedCkpt = true
+		chosenImage = res.LocalImage
+		pullPolicy = corev1.PullNever
+		stripArgs = cw.Spec.StripArgsOnRestore
+	} else if !res.UseBaseImage && res.ImageDigest != "" && res.Watermark > 0 {
+		usedCkpt = true
+		tier = "tier2-remote"
 		chosenImage = fmt.Sprintf("%s@%s", strings.TrimRight(cw.Spec.CheckpointRepo, "/"), res.ImageDigest)
 		pullPolicy = corev1.PullAlways
 		stripArgs = cw.Spec.StripArgsOnRestore
+	} else if tier == "" {
+		tier = "base"
 	}
 
 	nextGen := cw.Status.RestoreCount + 1
@@ -380,10 +426,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, namespace, name string) (tim
 	restoreAnns := map[string]string{
 		annRestoreGen:        strconv.FormatInt(nextGen, 10),
 		annUsedCheckpoint:    strconv.FormatBool(usedCkpt),
+		annRestoreTier:       tier,
 		annRestoredDigest:    res.ImageDigest,
 		annRestoredWatermark: strconv.FormatUint(res.Watermark, 10),
 	}
 	replacement := buildPod(cw, podName, chosenImage, pullPolicy, stripArgs, restoreAnns)
+	if tier == "tier1-local" && res.LocalNode != "" && replacement.Spec.NodeName == "" {
+		replacement.Spec.NodeName = res.LocalNode
+	}
 	created, err := r.KubeClient.CoreV1().Pods(namespace).Create(ctx, replacement, metav1.CreateOptions{})
 	if err != nil {
 		if apierrors.IsAlreadyExists(err) {
@@ -397,6 +447,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, namespace, name string) (tim
 		Str("pod", created.Name).
 		Str("uid", string(created.UID)).
 		Bool("used_checkpoint", usedCkpt).
+		Str("tier", tier).
 		Str("digest", res.ImageDigest).
 		Uint64("watermark", res.Watermark).
 		Str("image", chosenImage).
@@ -409,6 +460,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, namespace, name string) (tim
 	st.ActivePodUID = string(created.UID)
 	st.RestoreCount = nextGen
 	st.UsedCheckpointOnLastRestore = usedCkpt
+	st.LastRestoredTier = tier
 	st.LastRestoredDigest = res.ImageDigest
 	st.LastRestoredImage = chosenImage
 	st.LastRestoredWatermark = res.Watermark
